@@ -53,7 +53,8 @@ struct Preset {
     std::string  name;
     double       pan = 0, tilt = 0, zoom = 0;
     PresetStatus status = PresetStatus::CONFIRMED;
-};struct Waypoint { DeviceId deviceId = 0; std::string presetId; int dwellMs = 3000; int frames = 3;
+};
+struct Waypoint { DeviceId deviceId = 0; std::string presetId; int dwellMs = 3000; int frames = 3;
                   JsonPtr focusParams; };                  // 巡检路径中的一个驻留点
 struct Route    { std::string id; std::vector<Waypoint> waypoints; };  // 一条巡检路线
 struct InspectionTask {
@@ -61,45 +62,6 @@ struct InspectionTask {
     std::string schedule;              // cron 或触发条件
     std::vector<DeviceId> cameraSet;   // 本次涉及的相机
     JsonPtr alarmPolicy;               // 本次采用的告警策略
-};
-
-// ————————————————————————————————————————————————
-//  上层 · 编排辅助器
-// ————————————————————————————————————————————————
-class PresetManager final {                    // 预置位表(设备 -> 一组预置位)
-public:
-    void setPreset(DeviceId, const Preset&);
-    const Preset* find(DeviceId, const std::string& presetId) const;
-    bool gotoPreset(DeviceId, const std::string& presetId);   // -> PtzDevice.control(GOTO_PRESET)
-    void bindPtz(DeviceId cam, DeviceId ptz) { camPtz_[cam] = ptz; }  // 相机与云台的从属关系
-    DeviceId ptzFor(DeviceId cam) const {                              // 查该相机对应云台(无则返回 0)
-        auto it = camPtz_.find(cam); return it == camPtz_.end() ? 0 : it->second;
-    }
-
-    // —— 自动对齐产出：只进 DRAFT 区，与正式表同表不同态，确认后才生效 ——
-    // 返回生成的候选 id；同名/同参数重复产出时复用已有 id，避免候选表无限膨胀。
-    std::string addDraft(DeviceId cam, const Preset& p);
-    bool        confirm(DeviceId cam, const std::string& id);
-    std::size_t candidateCount(DeviceId cam) const;
-private:
-    std::unordered_map<DeviceId, std::vector<Preset>> table_;   // 预置位表
-    std::unordered_map<DeviceId, DeviceId> camPtz_;             // 相机 -> 其云台设备
-};
-
-class StreamParamManager final {               // 取流参数装配
-public:
-    // 设定从 NVR/摄像头取哪路/码流/分辨率/时段 -> 目标设备.configure(mediaParams)
-    bool configureSource(DeviceId, const JsonPtr& mediaParams);
-};
-
-class PolicyEngine final {                     // 告警策略(演示: 类别->是否告警 + 分数门限)
-public:
-    void addRule(const std::string& label, float minScore);   // 命中该类别且分数达标即告警
-    bool evaluate(const Detection& det) const;                // 命中规则返回 true
-    std::size_t ruleCount() const { return rules_.size(); }
-private:
-    struct Rule { std::string label; float minScore; };
-    std::vector<Rule> rules_;
 };
 
 // 巡检执行的阶段(编排状态机的状态)

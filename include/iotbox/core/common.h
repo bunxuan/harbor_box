@@ -99,8 +99,8 @@ using Command = Message;   // 指令即 type==COMMAND 的 Message
 using Event   = Message;   // 事件即 type==EVENT 的 Message
 using Task    = Message;   // 单元之间投递的工作项，现阶段复用 Message
 
-// 一次目标检测结果：由 HAL.npuRun / DetectUnit 产出，供 PolicyEngine 判定、Orchestrator 联动、
-// Postprocessor 画框。放在 common 层是为了让 driver.h(HAL) 与 business.h(编排/策略) 都能引用同一份。
+// 一次目标检测结果：由 HAL.npuRun / DetectUnit 产出，供巡检判定、上报与 Postprocessor 画框。
+// 放在 common 层是为了让 driver.h(HAL) 与 business.h(判定/上报) 都能引用同一份。
 struct Detection {
     DeviceId    device = 0;    // 产生该结果的设备(相机/NVR)
     std::string label;         // 类别名(如 person / helmet / smoke)
