@@ -115,3 +115,19 @@ if(UNIX AND IOTBOX_WITH_RKNN)
         message(STATUS "RKNN replay skipped (OpenCV=${OPENCV4_FOUND}, rknn_api=${RKNN_INCLUDE_DIR}, rknnrt=${RKNN_LIBRARY})")
     endif()
 endif()
+
+# 实验室入口按构建能力挂真机实现：
+#   iotbox_vision 存在 -> 挂 ECC 偏移(--rknn 与否都用)
+#   iotbox_rknn 存在   -> 支持 --rknn 真实推理
+# 两个都不存在时保持纯 Mock + 零偏移，并在启动时明确打印，不静默降级。
+if(TARGET iotbox_vision)
+    target_link_libraries(iotbox_lab PRIVATE iotbox_vision)
+    target_compile_definitions(iotbox_lab PRIVATE IOTBOX_LAB_WITH_ECC=1)
+endif()
+if(TARGET iotbox_rknn)
+    target_link_libraries(iotbox_lab PRIVATE iotbox_rknn)
+    target_compile_definitions(iotbox_lab PRIVATE IOTBOX_LAB_WITH_RKNN=1)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
+        target_link_libraries(iotbox_lab PRIVATE stdc++fs)
+    endif()
+endif()

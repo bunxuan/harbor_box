@@ -46,10 +46,20 @@ cmake --build build -j
 # 生产巡检入口（板端，需 OpenCV + RKNN）
 ./build/iotbox_inspect config/config.json task.json
 
+# 实验室单通道入口：同一套 config.json，只跑一个本地通道、报告只打印
+./build/iotbox_lab config/config.json task.json [--synthetic] [--rknn] [--channel N]
+
 # 交叉编译到瑞芯微 aarch64（示例）
 cmake -B build-arm -DCMAKE_TOOLCHAIN_FILE=toolchain-aarch64.cmake -DCMAKE_CXX_FLAGS="-mcpu=cortex-a76 -O2"
 cmake --build build-arm -j
 ```
+
+`iotbox_lab` 与 `iotbox_inspect` 共用 `AppConfig`（`config.json` + `camera/model/calibration/standard`），区别只在单通道、只打印：
+
+- 默认 `MockInspector`：框直接取标定 ROI、`score=0.95`，**判定必命中，只验链路不验模型**，启动会打印该提示；
+- 板端加 `--rknn` 才切 `RknnInspector`；没编 OpenCV/RKNN 时 `--rknn` 直接报错退出，不静默退回 Mock；
+- 编了 `iotbox_vision` 就挂 `EccOffsetEstimator`，否则启动打印 `offset=DISABLED`，`dx/dy` 固定 0；
+- `--synthetic` 不接 NVR，用合成帧跑链路（与 `--rknn` 互斥）。
 
 `iotbox_demo` 三段演示：
 

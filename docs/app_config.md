@@ -68,7 +68,15 @@ config/
 
 # 本地链路自检：不真的 POST 报告
 ./iotbox_inspect config/config.json task.json --dry-run
+
+# 实验室单通道：同一套配置，只跑一个本地通道，报告只打印
+./iotbox_lab config/config.json task.json --channel 1
+./iotbox_lab config/config.json task.json --channel 1 --rknn     # 板端真实推理
+./iotbox_lab config/config.json task.json --synthetic            # 无 NVR 冒烟
 ```
+
+`iotbox_lab` 也走 `AppConfig`，不再手工读 `config.json + calibration.json`。
+它的 Mock/真实推理、ECC 是否可用都在启动时打印，避免把“链路通”误读成“模型对”。
 
 `iotbox_config_dump` 只打印摘要，不打印 token/password。
 
