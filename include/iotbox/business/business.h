@@ -116,17 +116,23 @@ private:
     void abortRoutes();                                   // 停止: 通知各采图单元在 waypoint 边界退出
 
     // —— 任务状态(固化快照, 运行期不再读 payload) ——
+    // 两级结构: 物理预置位(要转台/抓图/ECC/推理各一次) -> 其下的业务算法点(逐点判定+上报)。
+    // 这层归并在编排者做, 与任务里的下发顺序无关; 采图单元只照 groups 顺序执行。
+    struct ChannelPoint {
+        int         busId = 0;      // 业务侧ID(标定表 key / 上报归账)
+        std::string name;           // 业务点名(报告用)
+    };
     struct ChannelPreset {
         int         presetSn = 0;   // 设备侧预置位号(goto 用)
-        int         busId    = 0;   // 业务侧ID(上报归账用)
-        std::string name;           // 预置位名(报告用)
         std::string standardImg;    // 标准图路径/标签(offset 用)
+        std::vector<ChannelPoint> points;   // 同一物理位下的算法点
     };
     struct ChannelRoute {
         std::string taskId;         // 一条命令的任务号(message_id), 用于作废在途结果
         std::string taskName, sipId, channel, alarmUpload;
         int         localChannel = 1;
         std::vector<ChannelPreset> presets;
+        std::size_t pointTotal = 0; // 本通道业务点总数(上报 success/total 的分母)
     };
     struct RouteContext {
         ChannelRoute route;
@@ -191,8 +197,9 @@ private:
 
 // ————————————————————————————————————————————————
 //  永耀采图单元(单线程): 一条 Route 的唯一执行者
-//  输入 cmd/yy-run {routeId, channel, presets[{presetSn,busId,name}]} -> 按顺序 goto/驻留/抓图/
-//  清晰度重试 -> 每个预置位 post evt/yy-captured{..., ok, metrics} 回编排者 -> 跑完回 1 号位。
+//  输入 cmd/yy-run {routeId, channel, presets[{presetSn, standardImg, points[{busId,name}]}]}
+//  -> 逐物理位 goto/驻留/抓图/清晰度重试/ECC -> 每个物理位 post 一条 evt/yy-captured{..., ok, metrics, points}
+//  回编排者(该位下的业务点由编排者逐点判定) -> 跑完回 1 号位。
 //  requestAbort() 由编排者线程直接置位(原子)，本单元在 waypoint 边界退出，不在队列里排队等待。
 // ————————————————————————————————————————————————
 class YyCaptureUnit final : public WorkerUnitBase {
@@ -219,8 +226,8 @@ private:
 
 // ————————————————————————————————————————————————
 //  永耀推理单元(单线程; 真机按 NPU 核数扩线程, 同 DetectUnit 路线)
-//  输入 cmd/yy-infer {routeId,presetSn,busId,name,channel,dx,dy} + bytes=FrameHandle
-//  -> IInspector 识别(不做平移, 偏移由 judge 扣一次) -> release 帧 -> post evt/yy-recognized 回编排者。
+//  输入 cmd/yy-infer {routeId,presetSn,channel,dx,dy,points[...]} + bytes=FrameHandle
+//  -> IInspector 识别一次(不做平移, 偏移由 judge 扣一次) -> release 帧 -> post evt/yy-recognized 回编排者。
 // ————————————————————————————————————————————————
 class YyInferUnit final : public WorkerUnitBase {
 public:

@@ -148,20 +148,33 @@ void InspectionOrchestrator::beginBatch(Json& cmdJson) {
         for (std::size_t k = 0; k < ps.size(); ++k) {
             const int id   = jsonInt(ps[k].at("presetId"), 0);
             const int bus  = jsonInt(ps[k].at("presetBusId"), id);
-            ChannelPreset wp;
-            wp.busId = bus;
-            wp.name  = ps[k].at("presetName").asString("预置位" + std::to_string(bus));
             // 业务号 -> 设备侧预置位号: 标定表是唯一权威(busId != presetSn 时不至于转错位)
             const auto it = calibrations_.find(std::to_string(st.route.localChannel) + ":" + std::to_string(bus));
-            wp.presetSn = (it == calibrations_.end() || it->second.presetSn <= 0) ? bus : it->second.presetSn;
+            const int presetSn = (it == calibrations_.end() || it->second.presetSn <= 0) ? bus : it->second.presetSn;
+            std::string standardImg;
             if (it != calibrations_.end() && !standardRoot_.empty()) {
-                wp.standardImg = it->second.standardImg;
-                if (!wp.standardImg.empty()) {
-                    wp.standardImg = standardRoot_ +
-                        ((standardRoot_.back() == '/') ? "" : "/") + wp.standardImg;
+                standardImg = it->second.standardImg;
+                if (!standardImg.empty()) {
+                    standardImg = standardRoot_ +
+                        ((standardRoot_.back() == '/') ? "" : "/") + standardImg;
                 }
             }
-            st.route.presets.push_back(std::move(wp));
+            // 按物理预设位归组: 同一 presetSn 只转台/抓图/ECC/推理一次, 其下的点各判定各上报。
+            //   归并放这里而不是靠下发顺序相邻, 保证平台乱序下发也不会重复采图。
+            ChannelPreset* grp = nullptr;
+            for (auto& gp : st.route.presets) if (gp.presetSn == presetSn) { grp = &gp; break; }
+            if (!grp) {
+                ChannelPreset np;
+                np.presetSn = presetSn;
+                np.standardImg = standardImg;      // 同一 presetSn 的 standardImg 恒相同(实测 71/71)
+                st.route.presets.push_back(std::move(np));
+                grp = &st.route.presets.back();
+            }
+            ChannelPoint pt;
+            pt.busId = bus;
+            pt.name  = ps[k].at("presetName").asString("预置位" + std::to_string(bus));
+            grp->points.push_back(std::move(pt));
+            ++st.route.pointTotal;
         }
 
         if (st.route.presets.empty()) continue;
@@ -187,8 +200,8 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
         // 没有该通道的采图单元: 整条路线计失败, 不静默卡死
         RouteContext* st = nullptr;
         for (auto& s : routes_) if (&s.route == &r) { st = &s; break; }
-        if (st) { st->skipped = st->route.presets.size(); st->done = true; }
-        abortedCount_ += r.presets.size();
+        if (st) { st->skipped = st->route.pointTotal; st->done = true; }
+        abortedCount_ += r.pointTotal;
         std::printf("[orchestrator] route %s: no capture unit for channel %d\n",
                     r.taskId.c_str(), r.localChannel);
         return false;
@@ -202,12 +215,18 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
     run["epoch"]   = Json(static_cast<std::int64_t>(epoch_));
     run["channel"] = Json(r.localChannel);
     run["presets"] = Json::array();
-    for (const auto& wp : r.presets) {
+    for (const auto& g : r.presets) {
         Json o = Json::object();
-        o["presetSn"] = Json(wp.presetSn);
-        o["busId"]    = Json(wp.busId);
-        o["name"]     = Json(wp.name);
-        o["standardImg"] = Json(wp.standardImg);
+        o["presetSn"] = Json(g.presetSn);
+        o["standardImg"] = Json(g.standardImg);
+        Json pts = Json::array();
+        for (const auto& pt : g.points) {
+            Json x = Json::object();
+            x["busId"] = Json(pt.busId);
+            x["name"]  = Json(pt.name);
+            pts.push_back(x);
+        }
+        o["points"] = pts;
         run["presets"].push_back(o);
     }
     q.payload.json = makeJson(std::move(run));
@@ -227,29 +246,30 @@ void InspectionOrchestrator::onCaptured(Task& t) {
         return;
     }
 
-    // —— 采图失败(3 次仍糊/抓图错): 跳过该预置位; 采图单元会继续下一个 ——
+    // —— 采图失败(3 次仍糊/抓图错): 该物理位下的所有点一起跳过; 采图单元继续下一个 ——
+    Json& pts = p["points"];
+    const std::size_t nPts = pts.size();
     if (!p.at("ok").asBool(false)) {
-        std::printf("[p%d] capture abandoned (attempts=%d clarity=%.0f) -> skipped\n",
+        std::printf("[p%d] capture abandoned (attempts=%d clarity=%.0f) -> %zu point(s) skipped\n",
                     static_cast<int>(p.at("presetSn").asInt()),
                     static_cast<int>(p.at("attempts").asInt()),
-                    static_cast<double>(p.at("clarity").asNumber()));
-        ++st->skipped;
+                    static_cast<double>(p.at("clarity").asNumber()), nPts);
+        st->skipped += nPts;
         markDone(routeId);
         return;
     }
 
-    // —— 有帧: 投推理单元(帧所有权随消息转移, 推理完 release) ——
+    // —— 有帧: 一次推理服务该物理位下的全部业务点(帧所有权随消息转移) ——
     Task q;
     q.type = MsgType::COMMAND;
     q.payload.topic = "cmd/yy-infer";
     Json ip = Json::object();
     ip["routeId"]  = Json(routeId);
     ip["presetSn"] = Json(static_cast<std::int64_t>(p.at("presetSn").asInt()));
-    ip["busId"]    = Json(static_cast<std::int64_t>(p.at("busId").asInt()));
-    ip["name"]     = Json(p.at("name").asString(""));
     ip["channel"]  = Json(static_cast<std::int64_t>(p.at("channel").asInt(st->route.localChannel)));
     ip["dx"]       = Json(static_cast<double>(p.at("dx").asNumber()));
     ip["dy"]       = Json(static_cast<double>(p.at("dy").asNumber()));
+    ip["points"]   = pts;                       // 原样转交, 推理完由编排者逐点判定
     q.payload.json = makeJson(std::move(ip));
     packHandle(q, fh);
     inferUnit_->post(q);
@@ -264,20 +284,11 @@ void InspectionOrchestrator::onRecognized(Task& t) {
     for (auto& s : routes_) if (s.route.taskId == routeId) { st = &s; break; }
     if (!running_ || !st) return;                      // 已停止/已换任务 -> 丢弃, 不上报
 
-    const int sn   = static_cast<int>(p.at("presetSn").asInt());
-    const int bus  = static_cast<int>(p.at("busId").asInt(sn));
-    const int ch   = static_cast<int>(p.at("channel").asInt(st->route.localChannel));
-    const std::string name = p.at("name").asString("预置位" + std::to_string(bus));
+    const int sn = static_cast<int>(p.at("presetSn").asInt());
+    const int ch = static_cast<int>(p.at("channel").asInt(st->route.localChannel));
+    const double dx = p.at("dx").asNumber(), dy = p.at("dy").asNumber();
 
-    // —— 判定: 查标定表 -> judge(识别框不做平移, 偏移只由 judge 扣一次) ——
-    auto it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(bus));
-    if (it == calibrations_.end()) it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(sn));
-    if (it == calibrations_.end()) {
-        std::printf("[p%d] recognized but no calibration -> skipped\n", bus);
-        ++st->skipped;
-        markDone(routeId);
-        return;
-    }
+    // 识别只跑了一次(整个物理预置位), 这里解析一次, 供该位下所有业务点复用。
     std::vector<YyRecognition> recs;
     Json& arr = p["recs"];
     for (std::size_t i = 0; i < arr.size(); ++i) {
@@ -291,31 +302,45 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         r.angle = static_cast<float>(arr[i].at("angle").asNumber());
         recs.push_back(r);
     }
-    const double dx = p.at("dx").asNumber(), dy = p.at("dy").asNumber();
-    const YyJudgeResult r = judge_.judge(recs, it->second,
-                                         static_cast<float>(dx), static_cast<float>(dy));
 
-    ++st->judged;
-    ++processedCount_;
-    ++reportCount_;
+    // —— 逐业务点判定 + 上报: 同一帧/同一 ECC 偏移, 各自查自己的标定框 ——
+    Json& pts = p["points"];
+    for (std::size_t k = 0; k < pts.size(); ++k) {
+        const int bus = static_cast<int>(pts[k].at("busId").asInt(sn));
+        const std::string name = pts[k].at("name").asString("预置位" + std::to_string(bus));
 
-    // —— 上报: 归一报告 -> 总线 -> 装配根直通转 egress(带任务级 URL/token) ——
-    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    JsonPtr rep = assembleYyReport(st->route.taskName, st->route.sipId, st->route.channel,
-                                   name, sn, bus, it->second.type,
-                                   static_cast<int>(st->judged),
-                                   static_cast<int>(st->route.presets.size()), r, nowMs);
-    Message ev;
-    ev.type = MsgType::EVENT;
-    ev.origin = ProtocolId::MQTT;
-    ev.payload.topic = "evt/inspection-report";
-    ev.payload.json = rep;
-    ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
-    ev.egressToken = reportToken_;
-    if (bus_) bus_->publish(ev);
-    std::printf("[p%d] judged: %s -> reported (%zu/%zu)\n", bus, r.alarmType.c_str(),
-                st->judged, st->route.presets.size());
+        auto it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(bus));
+        if (it == calibrations_.end()) it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(sn));
+        if (it == calibrations_.end()) {
+            std::printf("[p%d] recognized but no calibration -> skipped\n", bus);
+            ++st->skipped;
+            continue;
+        }
+        const YyJudgeResult r = judge_.judge(recs, it->second,
+                                             static_cast<float>(dx), static_cast<float>(dy));
+
+        ++st->judged;
+        ++processedCount_;
+        ++reportCount_;
+
+        // —— 上报: 归一报告 -> 总线 -> 装配根直通转 egress(带任务级 URL/token) ——
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        JsonPtr rep = assembleYyReport(st->route.taskName, st->route.sipId, st->route.channel,
+                                       name, sn, bus, it->second.type,
+                                       static_cast<int>(st->judged),
+                                       static_cast<int>(st->route.pointTotal), r, nowMs);
+        Message ev;
+        ev.type = MsgType::EVENT;
+        ev.origin = ProtocolId::MQTT;
+        ev.payload.topic = "evt/inspection-report";
+        ev.payload.json = rep;
+        ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
+        ev.egressToken = reportToken_;
+        if (bus_) bus_->publish(ev);
+        std::printf("[p%d] judged: %s -> reported (%zu/%zu)\n", bus, r.alarmType.c_str(),
+                    st->judged, st->route.pointTotal);
+    }
 
     markDone(routeId);
 }
@@ -324,10 +349,10 @@ void InspectionOrchestrator::markDone(const std::string& routeId) {
     RouteContext* st = nullptr;
     for (auto& s : routes_) if (s.route.taskId == routeId) { st = &s; break; }
     if (!st || st->done) return;
-    if (st->judged + st->skipped < st->route.presets.size()) return;
+    if (st->judged + st->skipped < st->route.pointTotal) return;
     st->done = true;
     std::printf("[orchestrator] route %s done: judged %zu, skipped %zu, total %zu\n",
-                routeId.c_str(), st->judged, st->skipped, st->route.presets.size());
+                routeId.c_str(), st->judged, st->skipped, st->route.pointTotal);
     for (const auto& s : routes_) if (!s.done) return;   // 还有通道没跑完
     running_ = false;
     phase_ = InspPhase::DONE;
@@ -340,7 +365,7 @@ void InspectionOrchestrator::abortRoutes() {
     for (auto& kv : captureUnits_) if (kv.second) { kv.second->requestAbort(); kv.second->setEpoch(epoch_); }
     std::size_t remaining = 0;
     for (const auto& s : routes_) {
-        const std::size_t left = s.route.presets.size() - s.judged - s.skipped;
+        const std::size_t left = s.route.pointTotal - s.judged - s.skipped;
         remaining += left;
     }
     abortedCount_ += remaining;
@@ -445,56 +470,42 @@ void YyCaptureUnit::doRun(Json& p) {
     Json& presets = p["presets"];
 
     // 整条路线在本线程顺序执行; 每个物理预置位之间检查中止标志(编排者跨线程直接置位)。
-    // 同一 presetSn 可能对应多个 preset_bus_id(生产 157 点只有 29 个物理位):
-    // 只 goto/抓图一次, 再给每个业务点各回一条 evt/yy-captured(帧按点数 retain)。
-    for (std::size_t i = 0; i < presets.size();) {
+    // groups 已由编排者按 presetSn 归并: 一个 group = 一次 goto/抓图/ECC/推理,
+    //   其下 points 是该物理位要判定的业务点(1~18 个)。一帧只服务一次推理, 无需按点数 retain。
+    std::size_t ptsGroups = 0, nPoints = 0;
+    for (std::size_t i = 0; i < presets.size(); ++i) {
         if (abortReq_.load()) break;
-        const int sn = static_cast<int>(presets[i].at("presetSn").asInt());
-        const std::string standardImg = presets[i].at("standardImg").asString("");
-
-        std::size_t j = i + 1;
-        while (j < presets.size() &&
-               static_cast<int>(presets[j].at("presetSn").asInt()) == sn) {
-            ++j;
-        }
-        const std::size_t group = j - i;
+        Json& g = presets[i];
+        const int sn = static_cast<int>(g.at("presetSn").asInt());
+        const std::string standardImg = g.at("standardImg").asString("");
+        ++ptsGroups;
+        nPoints += static_cast<std::size_t>(g.at("points").size());
 
         FrameHandle fh;
         YyCaptureMeta meta;
         const bool ok = capturer_.capturePreset(ch, sn, fh, meta, standardImg);
         if (ok) ++captured_;
 
-        // 一个物理帧要服务 group 个业务点: 先补 group-1 个引用, 每个事件各持一份。
-        if (ok && pool_ && group > 1) {
-            for (std::size_t k = 1; k < group; ++k) pool_->retain(fh);
-        }
-
-        for (std::size_t k = 0; k < group; ++k) {
-            const Json& pj = presets[i + k];
-            const int bus = static_cast<int>(pj.at("busId").asInt(sn));
-            const std::string name = pj.at("name").asString("预置位" + std::to_string(bus));
-
-            Task ev;
-            ev.type = MsgType::EVENT;
-            ev.payload.topic = "evt/yy-captured";
-            Json r = Json::object();
-            r["routeId"]  = Json(routeId);
-            r["presetSn"] = Json(static_cast<std::int64_t>(sn));
-            r["busId"]    = Json(static_cast<std::int64_t>(bus));
-            r["name"]     = Json(name);
-            r["channel"]  = Json(static_cast<std::int64_t>(ch));
-            r["ok"]       = Json(ok);
-            r["clarity"]  = Json(static_cast<double>(meta.clarity));
-            r["attempts"] = Json(static_cast<std::int64_t>(meta.attempts));
-            r["dx"]       = Json(static_cast<double>(meta.dx));
-            r["dy"]       = Json(static_cast<double>(meta.dy));
-            ev.payload.json = makeJson(std::move(r));
-            if (ok) packHandle(ev, fh);
-            const int posted = orch_ ? orch_->post(ev) : -1;
-            if (posted != 0 && ok && pool_) pool_->release(fh);   // 队列满/无编排者: 归还这一份引用
-        }
-        i = j;
+        Task ev;
+        ev.type = MsgType::EVENT;
+        ev.payload.topic = "evt/yy-captured";
+        Json r = Json::object();
+        r["routeId"]  = Json(routeId);
+        r["presetSn"] = Json(static_cast<std::int64_t>(sn));
+        r["channel"]  = Json(static_cast<std::int64_t>(ch));
+        r["ok"]       = Json(ok);
+        r["clarity"]  = Json(static_cast<double>(meta.clarity));
+        r["attempts"] = Json(static_cast<std::int64_t>(meta.attempts));
+        r["dx"]       = Json(static_cast<double>(meta.dx));
+        r["dy"]       = Json(static_cast<double>(meta.dy));
+        r["points"]   = g["points"];              // 原样转交: 编排者据此逐点判定+上报
+        ev.payload.json = makeJson(std::move(r));
+        if (ok) packHandle(ev, fh);
+        const int posted = orch_ ? orch_->post(ev) : -1;
+        if (posted != 0 && ok && pool_) pool_->release(fh);   // 队列满/无编排者: 归还句柄
     }
+    std::printf("[capture] route %s: %zu preset(s) -> service %zu point(s)\n",
+                routeId.c_str(), ptsGroups, nPoints);
 
     // 跑完/中止都回 1 号预置位(由本单元执行, 不占编排者线程)
     capturer_.goHome(ch);
@@ -526,9 +537,7 @@ void YyInferUnit::handleNow(Task& t) {
     Json& p = *t.payload.json;
     const std::string routeId = p.at("routeId").asString("");
     const int sn    = static_cast<int>(p.at("presetSn").asInt());
-    const int bus   = static_cast<int>(p.at("busId").asInt(sn));
     const int ch    = static_cast<int>(p.at("channel").asInt(1));
-    const std::string name = p.at("name").asString("");
     const float dx  = static_cast<float>(p.at("dx").asNumber());
     const float dy  = static_cast<float>(p.at("dy").asNumber());
     const FrameHandle fh = unpackHandle(t);
@@ -544,11 +553,10 @@ void YyInferUnit::handleNow(Task& t) {
     Json r = Json::object();
     r["routeId"]  = Json(routeId);
     r["presetSn"] = Json(static_cast<std::int64_t>(sn));
-    r["busId"]    = Json(static_cast<std::int64_t>(bus));
-    r["name"]     = Json(name);
     r["channel"]  = Json(static_cast<std::int64_t>(ch));
     r["dx"]       = Json(static_cast<double>(dx));
     r["dy"]       = Json(static_cast<double>(dy));
+    r["points"]   = p["points"];              // 该物理位下的全部业务点, 原样回传
     Json arr = Json::array();
     for (const auto& rec : recs) {
         Json o = Json::object();
