@@ -28,11 +28,9 @@ public:
     void shutdown();                                    // 逆序停线程、关设备、停监控
 
     // 演示驱动
-    void submitInspection(const InspectionTask& t);     // 下发一次巡检任务
     DeviceId          mockPtzId()             const { return ptzId_; }
 
     // 观测计数器(验证端到端数据流动)
-    std::size_t alarms()     const { return orchestrator_.alarms(); }
     std::size_t pumped()     const { return stream_.framesPumped(); }
     std::size_t detections() const { return detect_.detections(); }
     std::size_t flushed()    const { return storageLog_.flushed(); }

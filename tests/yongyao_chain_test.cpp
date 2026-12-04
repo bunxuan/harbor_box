@@ -311,7 +311,7 @@ int main() {
         infUnit.init(rt);
         capUnit.attach(&devices, &control, camId, &raw->pool(), cfg, &orch);
         infUnit.attach(&raw->pool(), &ins, &orch);
-        orch.attach(rt, nullptr, &bus, nullptr, nullptr, nullptr, nullptr);  // 永耀路径不用 stream/detect
+        orch.attach(rt, nullptr, &bus, nullptr);  // 永耀路径不用设备/控制
         orch.attachInspectionUnits(&capUnit, &infUnit);
         orch.setReportToken("test-token");
 

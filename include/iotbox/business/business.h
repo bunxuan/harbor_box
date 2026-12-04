@@ -29,6 +29,10 @@
 
 namespace iotbox {
 
+// 前向声明: 三大能力服务互相引用，类体定义在其后，故在此先声明名字。
+class StreamService;
+class DetectUnit;
+
 // ————————————————————————————————————————————————
 //  帧句柄 / 检测结果 在 Message 里的打包(仅 8 字节句柄或几个字段, 不搬大帧)
 // ————————————————————————————————————————————————
@@ -109,28 +113,21 @@ class YyInferUnit;
 
 // ————————————————————————————————————————————————
 //  上层 · 编排者(单线程 actor)
-//  收外部指令(cmd/inspection) -> 走到预置位 -> 令取流 -> 收检测结果 -> 判定 -> 联动/落盘
+//  cmd/inspection(带 tasks[]) -> 折成 Route -> 令采图单元逐点拍 -> 令推理单元识别
+//  -> 判定 -> 上报 -> 推下一个预置位(全程事件回流驱动, 不阻塞)
 // ————————————————————————————————————————————————
 class InspectionOrchestrator final : public WorkerUnitBase {
 public:
     UnitId id() const override { return id_; }
-    void   init(RuntimeManager& rt) override;             // 建输入队列 + 订阅检测回流
-    void   handleNow(Task& t) override;                   // 统一处理入口(cmd/inspection 或 evt/detect)
-    void   submitTask(const InspectionTask&);             // 外部注入一个巡检任务(演示直接调用)
-    void   onDetection(const Detection&);                 // 结果 -> 策略 -> 联动/上报/落盘
+    void   init(RuntimeManager& rt) override;             // 建输入队列
+    void   handleNow(Task& t) override;                   // cmd/inspection 与各单元回流
 
     // 装配期依赖注入(显式布线, 便于阅读依赖方向)
     void attach(RuntimeManager& rt, DeviceManager* dev, IMessageBus* bus,
-                class StreamService* stream, class DetectUnit* detect,
-                DeviceControlService* control, class StorageUnit* evStore);
-
-    // —— 装配期配置辅助(供 boot 灌入预置位/云台映射/告警规则) ——
-    void addPreset(DeviceId cam, const Preset& p) { presets_.setPreset(cam, p); }
-    void bindPtz(DeviceId cam, DeviceId ptz)      { presets_.bindPtz(cam, ptz); }
-    void addAlarmRule(const std::string& label, float minScore) { policy_.addRule(label, minScore); }
+                DeviceControlService* control);
 
     // —— 巡检任务: 编排者只做"发号令+判定+上报", 采图/推理各是一个独立单元 ——
-    // cmd/inspection 载荷带 tasks[] 走此路径; 富结构触发(submitTask)走 Route/Waypoint。
+    // cmd/inspection 载荷带 tasks[] 走此路径。
     // 单通道用法(演示/测试) + 多通道用法(每通道一个采图单元，各自独占线程)都支持。
     void attachInspectionUnits(YyCaptureUnit* cap, YyInferUnit* inf);
     void attachInspectionUnits(const std::vector<YyCaptureUnit*>& caps, YyInferUnit* inf);
@@ -144,10 +141,8 @@ public:
     std::size_t abortedCount()   const { return abortedCount_; }
 
     InspPhase phase() const { return phase_; }
-    std::size_t alarms() const { return alarmCount_; }
 private:
     struct ChannelRoute;                                   // 前向声明(方法签名先引用)
-    void runInspection(const InspectionTask& t);          // 逐 waypoint 推进(demo 内同步驱动)
 
     // —— 巡检任务: Route 驱动(一次投整条路线, 采图单元按 waypoint 顺序执行) ——
     //   采图不再"一步一乒乓": 编排者投一条 Route 即返回, 事件只用于判定/计数/上报。
@@ -201,20 +196,9 @@ private:
     RuntimeManager* rt_ = nullptr;
     DeviceManager*  devices_ = nullptr;
     IMessageBus*    bus_ = nullptr;
-    StreamService*  stream_ = nullptr;
-    DetectUnit*     detect_ = nullptr;
     DeviceControlService* control_ = nullptr;
-    StorageUnit*    evStore_ = nullptr;        // 事件落盘单元
-    PresetManager      presets_;
-    StreamParamManager streamParams_;
-    PolicyEngine       policy_;
-
-    // pending 槽：submitTask 只写自己的槽(富结构不入队序列化), 触发消息入队。
-    // 注意：这是"一次只跑一个同类任务"的简化，不做 taskId 排队(真机接外部下发时应改成队列)。
-    InspectionTask  pending_;                 // 通用巡检任务(富结构触发槽)
 
     InspPhase  phase_ = InspPhase::IDLE;
-    std::size_t alarmCount_ = 0;
 };
 
 // ————————————————————————————————————————————————

@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
     InspectionOrchestrator orch;
     orch.configure(ps.orchestrator);
     orch.init(rt);
-    orch.attach(rt, &devices, &bus, nullptr, nullptr, &control, nullptr);
+    orch.attach(rt, &devices, &bus, &control);
     orch.setReportToken(cfg.token.empty() ? "lab" : cfg.token);
     orch.setStandardRoot(cfg.standardRoot);          // ECC 标准图根目录
     for (const auto& kv : cfg.cameraChannels) orch.setChannelMap(kv.first, kv.second);

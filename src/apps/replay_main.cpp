@@ -211,7 +211,7 @@ int main(int argc, char** argv) {
     InspectionOrchestrator orch;
     orch.configure(ps.orchestrator);
     orch.init(rt);
-    orch.attach(rt, &devices, &bus, nullptr, nullptr, &control, nullptr);
+    orch.attach(rt, &devices, &bus, &control);
     orch.setReportToken("replay");
 
     for (auto& kv : plans) {

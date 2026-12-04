@@ -122,30 +122,18 @@ bool PolicyEngine::evaluate(const Detection& det) const {
 void InspectionOrchestrator::init(RuntimeManager& rt) {
     rt_ = &rt;
     WorkerUnitBase::init(rt);                 // 建本单元输入队列
-    // 默认策略: 检出 person 且置信度>=0.6 即告警(演示)
-    if (policy_.ruleCount() == 0) policy_.addRule("person", 0.6f);
 }
 void InspectionOrchestrator::attach(RuntimeManager& rt, DeviceManager* dev, IMessageBus* bus,
-                                    StreamService* stream, DetectUnit* detect,
-                                    DeviceControlService* control, StorageUnit* evStore) {
-    rt_ = &rt; devices_ = dev; bus_ = bus;
-    stream_ = stream; detect_ = detect; control_ = control; evStore_ = evStore;
-}
-void InspectionOrchestrator::submitTask(const InspectionTask& t) {
-    pending_ = t;                              // 富结构暂存, 不入队序列化
-    Task msg; msg.type = MsgType::COMMAND; msg.payload.topic = "cmd/inspection";
-    post(msg);                                 // 触发: 投进编排者自身输入队列
+                                    DeviceControlService* control) {
+    rt_ = &rt; devices_ = dev; bus_ = bus; control_ = control;
 }
 
 void InspectionOrchestrator::handleNow(Task& t) {
     const std::string& topic = t.payload.topic;
     if (topic == "cmd/inspection") {
-        // 按载荷形态分流: 带 tasks[] = YongYaoCodec 归一任务(协议巡检);
-        //                 无载荷   = submitTask 富结构触发(Route/Waypoint + stream/detect 链)
+        // 载荷带 tasks[] = YongYaoCodec 归一任务；缺 tasks[] 视为无效命令，直接忽略。
         if (t.payload.json && (*t.payload.json)["tasks"].isArray()) {
             beginBatch(*t.payload.json);       // 折成 N 条 Route 并整条下发, 立即返回
-        } else {
-            runInspection(pending_);           // 原 Route/Waypoint 链(发号即返回)
         }
     } else if (topic == "cmd/inspection-stop") {
         requestStop();                         // 停止: 推进到下一步时中止(不阻塞等待)
@@ -153,38 +141,6 @@ void InspectionOrchestrator::handleNow(Task& t) {
         onCaptured(t);                         // 采集单元回流: 帧 -> 投推理 / 失败跳过
     } else if (topic == "evt/yy-recognized") {
         onRecognized(t);                       // 推理单元回流: 判定 -> 上报 -> 推下一步
-    } else if (topic == "evt/detect") {
-        onDetection(unpackDetection(t));       // 检测回流 -> 判定联动
-    }
-}
-void InspectionOrchestrator::runInspection(const InspectionTask& t) {
-    phase_ = InspPhase::MOVING;
-    for (const auto& wp : t.route.waypoints) {
-        // 1) 走到预置位: 查相机对应云台, 经控制服务串行下发 goto
-        const Preset* p = presets_.find(wp.deviceId, wp.presetId);
-        if (p) {
-            const DeviceId ptz = presets_.ptzFor(wp.deviceId);
-            if (control_ && ptz) control_->control(ptz, "goto", p->pan, p->tilt, p->zoom);
-        }
-        // 2) 设定取流参数
-        streamParams_.configureSource(wp.deviceId, wp.focusParams);
-        // 3) 请求取 wp.frames 帧送检(异步: 投进流媒体单元队列)
-        phase_ = InspPhase::CAPTURING;
-        if (stream_) stream_->requestCapture(wp.deviceId, wp.frames > 0 ? wp.frames : 1);
-    }
-    phase_ = InspPhase::DETECTING;             // 结果将以 evt/detect 异步回流到 onDetection
-}
-void InspectionOrchestrator::onDetection(const Detection& d) {
-    if (!policy_.evaluate(d)) return;          // 未命中策略 -> 忽略
-    ++alarmCount_;
-    // 命中: 生成告警事件上总线(供上报/观察) + 落一条事件日志(供倒查)
-    Event e; e.type = MsgType::EVENT; e.payload.topic = "evt/alarm";
-    e.timestamp = static_cast<std::int64_t>(alarmCount_);
-    e.payload.json = detectionToJson(d.device, d);
-    if (bus_) bus_->publish(e);
-    if (evStore_) {
-        Task s = e; s.payload.topic = "store/write";   // 转成落盘任务投存储单元
-        evStore_->post(s);
     }
 }
 

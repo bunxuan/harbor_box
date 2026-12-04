@@ -62,19 +62,11 @@ void IotBox::boot(const JsonPtr& config, PlatformId soc) {
     IFrameSource* src = dynamic_cast<IFrameSource*>(camPtr);   // 相机既是 IDevice 也是帧源
     FrameBlockPool& pool = camPtr->pool();                      // 帧池始终留在设备层(L3)
     stream_.attach(src, &pool, &hal_, &detect_);                // 取帧 -> 预处理 -> 送检
-    detect_.attach(&pool, &hal_, &orchestrator_, camId_);       // 多线程推理 -> 结果回流编排
+    detect_.attach(&pool, &hal_, nullptr, camId_);              // 多线程推理; 结果只计数, 不回编排
     control_.attach(&devices_);                                 // 控制 -> 注册表取设备
-    orchestrator_.attach(runtime_, &devices_, &bus_, &stream_, &detect_, &control_, &storageLog_);
+    orchestrator_.attach(runtime_, &devices_, &bus_, &control_);
 
-    // 9) 编排策略与预置位(演示一条两点路线)
-    orchestrator_.addAlarmRule("person", 0.6f);
-    Preset pA; pA.id = "pA"; pA.name = "gate";  pA.pan = 0;   pA.tilt = 0;   pA.zoom = 1;
-    Preset pB; pB.id = "pB"; pB.name = "yard";  pB.pan = 90;  pB.tilt = 10;  pB.zoom = 2;
-    orchestrator_.addPreset(camId_, pA);
-    orchestrator_.addPreset(camId_, pB);
-    orchestrator_.bindPtz(camId_, ptzId_);                     // 相机由云台 ptzId_ 转向
-
-    // 10) 总线接线：
+    // 9) 总线接线：
     //   出向: 告警事件 -> 只投递到表示层 egress 邮箱(G-1), 由独立上报线程编解码发送,
     //         避免把网络 I/O 压回编排 actor 线程而阻塞巡检状态机。
     bus_.subscribe("evt/alarm", [this](const Message& m){ presentation_.enqueueEgress(m); });
@@ -95,10 +87,6 @@ void IotBox::run() {
     orchestrator_.start();
     devices_.startHeartbeat();// T6: 周期刷新各设备无锁快照
     presentation_.start();    // T1/T2: 网络 I/O 与信令解析
-}
-
-void IotBox::submitInspection(const InspectionTask& t) {
-    orchestrator_.submitTask(t);   // 直接投递(与外部经总线 cmd/inspection 两条入口殊途同归)
 }
 
 // ============================================================
