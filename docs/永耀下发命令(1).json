@@ -1,0 +1,1855 @@
+{
+  "task_config": [
+    {
+      "task_name": 54,
+      "alarm_upload": "https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour",
+      "camera_sip_id": "05741107011115434101",
+      "preset_algo": [
+        {
+          "preset_name": "预置位2",
+          "preset_id": 2,
+          "preset_bus_id": 2
+        },
+        {
+          "preset_name": "预置位3",
+          "preset_id": 3,
+          "preset_bus_id": 3
+        },
+        {
+          "preset_name": "预置位4",
+          "preset_id": 4,
+          "preset_bus_id": 4
+        },
+        {
+          "preset_name": "预置位5",
+          "preset_id": 5,
+          "preset_bus_id": 5
+        },
+        {
+          "preset_name": "预置位6",
+          "preset_id": 6,
+          "preset_bus_id": 6
+        },
+        {
+          "preset_name": "预置位7",
+          "preset_id": 7,
+          "preset_bus_id": 7
+        },
+        {
+          "preset_name": "预置位8",
+          "preset_id": 8,
+          "preset_bus_id": 8
+        },
+        {
+          "preset_name": "预置位9",
+          "preset_id": 9,
+          "preset_bus_id": 9
+        },
+        {
+          "preset_name": "预置位10",
+          "preset_id": 10,
+          "preset_bus_id": 10
+        },
+        {
+          "preset_name": "预置位11",
+          "preset_id": 11,
+          "preset_bus_id": 11
+        },
+        {
+          "preset_name": "预置位12",
+          "preset_id": 12,
+          "preset_bus_id": 12
+        },
+        {
+          "preset_name": "预置位13",
+          "preset_id": 13,
+          "preset_bus_id": 13
+        },
+        {
+          "preset_name": "预置位14",
+          "preset_id": 14,
+          "preset_bus_id": 14
+        },
+        {
+          "preset_name": "预置位15",
+          "preset_id": 15,
+          "preset_bus_id": 15
+        },
+        {
+          "preset_name": "预置位16",
+          "preset_id": 16,
+          "preset_bus_id": 16
+        },
+        {
+          "preset_name": "预置位17",
+          "preset_id": 17,
+          "preset_bus_id": 17
+        },
+        {
+          "preset_name": "预置位18",
+          "preset_id": 18,
+          "preset_bus_id": 18
+        },
+        {
+          "preset_name": "预置位19",
+          "preset_id": 19,
+          "preset_bus_id": 19
+        },
+        {
+          "preset_name": "预置位20",
+          "preset_id": 20,
+          "preset_bus_id": 20
+        },
+        {
+          "preset_name": "预置位21",
+          "preset_id": 21,
+          "preset_bus_id": 21
+        },
+        {
+          "preset_name": "预置位22",
+          "preset_id": 22,
+          "preset_bus_id": 22
+        },
+        {
+          "preset_name": "预置位23",
+          "preset_id": 23,
+          "preset_bus_id": 23
+        },
+        {
+          "preset_name": "预置位24",
+          "preset_id": 24,
+          "preset_bus_id": 24
+        },
+        {
+          "preset_name": "预置位25",
+          "preset_id": 25,
+          "preset_bus_id": 25
+        },
+        {
+          "preset_name": "预置位26",
+          "preset_id": 26,
+          "preset_bus_id": 26
+        },
+        {
+          "preset_name": "预置位27",
+          "preset_id": 27,
+          "preset_bus_id": 27
+        },
+        {
+          "preset_name": "预置位28",
+          "preset_id": 28,
+          "preset_bus_id": 28
+        },
+        {
+          "preset_name": "预置位29",
+          "preset_id": 29,
+          "preset_bus_id": 29
+        },
+        {
+          "preset_name": "预置位30",
+          "preset_id": 30,
+          "preset_bus_id": 30
+        },
+        {
+          "preset_name": "预置位31",
+          "preset_id": 31,
+          "preset_bus_id": 31
+        },
+        {
+          "preset_name": "预置位32",
+          "preset_id": 32,
+          "preset_bus_id": 32
+        },
+        {
+          "preset_name": "预置位33",
+          "preset_id": 33,
+          "preset_bus_id": 33
+        },
+        {
+          "preset_name": "预置位34",
+          "preset_id": 34,
+          "preset_bus_id": 34
+        },
+        {
+          "preset_name": "预置位35",
+          "preset_id": 35,
+          "preset_bus_id": 35
+        },
+        {
+          "preset_name": "预置位36",
+          "preset_id": 36,
+          "preset_bus_id": 36
+        },
+        {
+          "preset_name": "预置位37",
+          "preset_id": 37,
+          "preset_bus_id": 37
+        },
+        {
+          "preset_name": "预置位38",
+          "preset_id": 38,
+          "preset_bus_id": 38
+        },
+        {
+          "preset_name": "预置位39",
+          "preset_id": 39,
+          "preset_bus_id": 39
+        },
+        {
+          "preset_name": "预置位40",
+          "preset_id": 40,
+          "preset_bus_id": 40
+        },
+        {
+          "preset_name": "预置位41",
+          "preset_id": 41,
+          "preset_bus_id": 41
+        },
+        {
+          "preset_name": "预置位42",
+          "preset_id": 42,
+          "preset_bus_id": 42
+        },
+        {
+          "preset_name": "预置位43",
+          "preset_id": 43,
+          "preset_bus_id": 43
+        },
+        {
+          "preset_name": "预置位44",
+          "preset_id": 44,
+          "preset_bus_id": 44
+        },
+        {
+          "preset_name": "预置位45",
+          "preset_id": 45,
+          "preset_bus_id": 45
+        },
+        {
+          "preset_name": "预置位46",
+          "preset_id": 46,
+          "preset_bus_id": 46
+        },
+        {
+          "preset_name": "预置位47",
+          "preset_id": 47,
+          "preset_bus_id": 47
+        },
+        {
+          "preset_name": "预置位48",
+          "preset_id": 48,
+          "preset_bus_id": 48
+        },
+        {
+          "preset_name": "预置位49",
+          "preset_id": 49,
+          "preset_bus_id": 49
+        },
+        {
+          "preset_name": "预置位50",
+          "preset_id": 50,
+          "preset_bus_id": 50
+        },
+        {
+          "preset_name": "预置位51",
+          "preset_id": 51,
+          "preset_bus_id": 51
+        },
+        {
+          "preset_name": "预置位52",
+          "preset_id": 52,
+          "preset_bus_id": 52
+        },
+        {
+          "preset_name": "预置位53",
+          "preset_id": 53,
+          "preset_bus_id": 53
+        },
+        {
+          "preset_name": "预置位54",
+          "preset_id": 54,
+          "preset_bus_id": 54
+        },
+        {
+          "preset_name": "预置位55",
+          "preset_id": 55,
+          "preset_bus_id": 55
+        },
+        {
+          "preset_name": "预置位56",
+          "preset_id": 56,
+          "preset_bus_id": 56
+        },
+        {
+          "preset_name": "预置位57",
+          "preset_id": 57,
+          "preset_bus_id": 57
+        },
+        {
+          "preset_name": "预置位58",
+          "preset_id": 58,
+          "preset_bus_id": 58
+        },
+        {
+          "preset_name": "预置位59",
+          "preset_id": 59,
+          "preset_bus_id": 59
+        },
+        {
+          "preset_name": "预置位60",
+          "preset_id": 60,
+          "preset_bus_id": 60
+        },
+        {
+          "preset_name": "预置位61",
+          "preset_id": 61,
+          "preset_bus_id": 61
+        },
+        {
+          "preset_name": "预置位62",
+          "preset_id": 62,
+          "preset_bus_id": 62
+        },
+        {
+          "preset_name": "预置位63",
+          "preset_id": 63,
+          "preset_bus_id": 63
+        },
+        {
+          "preset_name": "预置位64",
+          "preset_id": 64,
+          "preset_bus_id": 64
+        },
+        {
+          "preset_name": "预置位65",
+          "preset_id": 65,
+          "preset_bus_id": 65
+        },
+        {
+          "preset_name": "预置位66",
+          "preset_id": 66,
+          "preset_bus_id": 66
+        },
+        {
+          "preset_name": "预置位67",
+          "preset_id": 67,
+          "preset_bus_id": 67
+        },
+        {
+          "preset_name": "预置位68",
+          "preset_id": 68,
+          "preset_bus_id": 68
+        },
+        {
+          "preset_name": "预置位69",
+          "preset_id": 69,
+          "preset_bus_id": 69
+        },
+        {
+          "preset_name": "预置位70",
+          "preset_id": 70,
+          "preset_bus_id": 70
+        },
+        {
+          "preset_name": "预置位71",
+          "preset_id": 71,
+          "preset_bus_id": 71
+        },
+        {
+          "preset_name": "预置位72",
+          "preset_id": 72,
+          "preset_bus_id": 72
+        },
+        {
+          "preset_name": "预置位73",
+          "preset_id": 73,
+          "preset_bus_id": 73
+        },
+        {
+          "preset_name": "预置位74",
+          "preset_id": 74,
+          "preset_bus_id": 74
+        },
+        {
+          "preset_name": "预置位75",
+          "preset_id": 75,
+          "preset_bus_id": 75
+        },
+        {
+          "preset_name": "预置位76",
+          "preset_id": 76,
+          "preset_bus_id": 76
+        },
+        {
+          "preset_name": "预置位77",
+          "preset_id": 77,
+          "preset_bus_id": 77
+        },
+        {
+          "preset_name": "预置位78",
+          "preset_id": 78,
+          "preset_bus_id": 78
+        },
+        {
+          "preset_name": "预置位79",
+          "preset_id": 79,
+          "preset_bus_id": 79
+        },
+        {
+          "preset_name": "预置位80",
+          "preset_id": 80,
+          "preset_bus_id": 80
+        },
+        {
+          "preset_name": "预置位81",
+          "preset_id": 81,
+          "preset_bus_id": 81
+        },
+        {
+          "preset_name": "预置位82",
+          "preset_id": 82,
+          "preset_bus_id": 82
+        },
+        {
+          "preset_name": "预置位83",
+          "preset_id": 83,
+          "preset_bus_id": 83
+        },
+        {
+          "preset_name": "预置位84",
+          "preset_id": 84,
+          "preset_bus_id": 84
+        },
+        {
+          "preset_name": "预置位85",
+          "preset_id": 85,
+          "preset_bus_id": 85
+        },
+        {
+          "preset_name": "预置位86",
+          "preset_id": 86,
+          "preset_bus_id": 86
+        },
+        {
+          "preset_name": "预置位87",
+          "preset_id": 87,
+          "preset_bus_id": 87
+        },
+        {
+          "preset_name": "预置位88",
+          "preset_id": 88,
+          "preset_bus_id": 88
+        },
+        {
+          "preset_name": "预置位89",
+          "preset_id": 89,
+          "preset_bus_id": 89
+        },
+        {
+          "preset_name": "预置位90",
+          "preset_id": 90,
+          "preset_bus_id": 90
+        },
+        {
+          "preset_name": "预置位91",
+          "preset_id": 91,
+          "preset_bus_id": 91
+        },
+        {
+          "preset_name": "预置位92",
+          "preset_id": 92,
+          "preset_bus_id": 92
+        },
+        {
+          "preset_name": "预置位93",
+          "preset_id": 93,
+          "preset_bus_id": 93
+        },
+        {
+          "preset_name": "预置位94",
+          "preset_id": 94,
+          "preset_bus_id": 94
+        },
+        {
+          "preset_name": "预置位95",
+          "preset_id": 95,
+          "preset_bus_id": 95
+        },
+        {
+          "preset_name": "预置位96",
+          "preset_id": 96,
+          "preset_bus_id": 96
+        },
+        {
+          "preset_name": "预置位97",
+          "preset_id": 97,
+          "preset_bus_id": 97
+        },
+        {
+          "preset_name": "预置位98",
+          "preset_id": 98,
+          "preset_bus_id": 98
+        },
+        {
+          "preset_name": "预置位99",
+          "preset_id": 99,
+          "preset_bus_id": 99
+        },
+        {
+          "preset_name": "预置位100",
+          "preset_id": 100,
+          "preset_bus_id": 100
+        },
+        {
+          "preset_name": "预置位101",
+          "preset_id": 101,
+          "preset_bus_id": 101
+        },
+        {
+          "preset_name": "预置位102",
+          "preset_id": 102,
+          "preset_bus_id": 102
+        },
+        {
+          "preset_name": "预置位103",
+          "preset_id": 103,
+          "preset_bus_id": 103
+        },
+        {
+          "preset_name": "预置位104",
+          "preset_id": 104,
+          "preset_bus_id": 104
+        },
+        {
+          "preset_name": "预置位105",
+          "preset_id": 105,
+          "preset_bus_id": 105
+        },
+        {
+          "preset_name": "预置位106",
+          "preset_id": 106,
+          "preset_bus_id": 106
+        },
+        {
+          "preset_name": "预置位107",
+          "preset_id": 107,
+          "preset_bus_id": 107
+        },
+        {
+          "preset_name": "预置位108",
+          "preset_id": 108,
+          "preset_bus_id": 108
+        },
+        {
+          "preset_name": "预置位109",
+          "preset_id": 109,
+          "preset_bus_id": 109
+        },
+        {
+          "preset_name": "预置位110",
+          "preset_id": 110,
+          "preset_bus_id": 110
+        },
+        {
+          "preset_name": "预置位111",
+          "preset_id": 111,
+          "preset_bus_id": 111
+        },
+        {
+          "preset_name": "预置位112",
+          "preset_id": 112,
+          "preset_bus_id": 112
+        },
+        {
+          "preset_name": "预置位113",
+          "preset_id": 113,
+          "preset_bus_id": 113
+        },
+        {
+          "preset_name": "预置位114",
+          "preset_id": 114,
+          "preset_bus_id": 114
+        },
+        {
+          "preset_name": "预置位115",
+          "preset_id": 115,
+          "preset_bus_id": 115
+        },
+        {
+          "preset_name": "预置位116",
+          "preset_id": 116,
+          "preset_bus_id": 116
+        },
+        {
+          "preset_name": "预置位117",
+          "preset_id": 117,
+          "preset_bus_id": 117
+        },
+        {
+          "preset_name": "预置位118",
+          "preset_id": 118,
+          "preset_bus_id": 118
+        },
+        {
+          "preset_name": "预置位119",
+          "preset_id": 119,
+          "preset_bus_id": 119
+        },
+        {
+          "preset_name": "预置位120",
+          "preset_id": 120,
+          "preset_bus_id": 120
+        },
+        {
+          "preset_name": "预置位121",
+          "preset_id": 121,
+          "preset_bus_id": 121
+        },
+        {
+          "preset_name": "预置位122",
+          "preset_id": 122,
+          "preset_bus_id": 122
+        },
+        {
+          "preset_name": "预置位123",
+          "preset_id": 123,
+          "preset_bus_id": 123
+        },
+        {
+          "preset_name": "预置位124",
+          "preset_id": 124,
+          "preset_bus_id": 124
+        },
+        {
+          "preset_name": "预置位125",
+          "preset_id": 125,
+          "preset_bus_id": 125
+        },
+        {
+          "preset_name": "预置位126",
+          "preset_id": 126,
+          "preset_bus_id": 126
+        },
+        {
+          "preset_name": "预置位127",
+          "preset_id": 127,
+          "preset_bus_id": 127
+        },
+        {
+          "preset_name": "预置位128",
+          "preset_id": 128,
+          "preset_bus_id": 128
+        },
+        {
+          "preset_name": "预置位129",
+          "preset_id": 129,
+          "preset_bus_id": 129
+        },
+        {
+          "preset_name": "预置位130",
+          "preset_id": 130,
+          "preset_bus_id": 130
+        },
+        {
+          "preset_name": "预置位131",
+          "preset_id": 131,
+          "preset_bus_id": 131
+        },
+        {
+          "preset_name": "预置位132",
+          "preset_id": 132,
+          "preset_bus_id": 132
+        },
+        {
+          "preset_name": "预置位133",
+          "preset_id": 133,
+          "preset_bus_id": 133
+        },
+        {
+          "preset_name": "预置位134",
+          "preset_id": 134,
+          "preset_bus_id": 134
+        },
+        {
+          "preset_name": "预置位135",
+          "preset_id": 135,
+          "preset_bus_id": 135
+        },
+        {
+          "preset_name": "预置位136",
+          "preset_id": 136,
+          "preset_bus_id": 136
+        },
+        {
+          "preset_name": "预置位137",
+          "preset_id": 137,
+          "preset_bus_id": 137
+        },
+        {
+          "preset_name": "预置位138",
+          "preset_id": 138,
+          "preset_bus_id": 138
+        },
+        {
+          "preset_name": "预置位139",
+          "preset_id": 139,
+          "preset_bus_id": 139
+        },
+        {
+          "preset_name": "预置位140",
+          "preset_id": 140,
+          "preset_bus_id": 140
+        },
+        {
+          "preset_name": "预置位141",
+          "preset_id": 141,
+          "preset_bus_id": 141
+        },
+        {
+          "preset_name": "预置位142",
+          "preset_id": 142,
+          "preset_bus_id": 142
+        },
+        {
+          "preset_name": "预置位143",
+          "preset_id": 143,
+          "preset_bus_id": 143
+        },
+        {
+          "preset_name": "预置位144",
+          "preset_id": 144,
+          "preset_bus_id": 144
+        },
+        {
+          "preset_name": "预置位145",
+          "preset_id": 145,
+          "preset_bus_id": 145
+        },
+        {
+          "preset_name": "预置位146",
+          "preset_id": 146,
+          "preset_bus_id": 146
+        },
+        {
+          "preset_name": "预置位147",
+          "preset_id": 147,
+          "preset_bus_id": 147
+        },
+        {
+          "preset_name": "预置位148",
+          "preset_id": 148,
+          "preset_bus_id": 148
+        },
+        {
+          "preset_name": "预置位149",
+          "preset_id": 149,
+          "preset_bus_id": 149
+        },
+        {
+          "preset_name": "预置位150",
+          "preset_id": 150,
+          "preset_bus_id": 150
+        },
+        {
+          "preset_name": "预置位151",
+          "preset_id": 151,
+          "preset_bus_id": 151
+        },
+        {
+          "preset_name": "预置位152",
+          "preset_id": 152,
+          "preset_bus_id": 152
+        },
+        {
+          "preset_name": "预置位153",
+          "preset_id": 153,
+          "preset_bus_id": 153
+        },
+        {
+          "preset_name": "预置位154",
+          "preset_id": 154,
+          "preset_bus_id": 154
+        },
+        {
+          "preset_name": "预置位155",
+          "preset_id": 155,
+          "preset_bus_id": 155
+        },
+        {
+          "preset_name": "预置位156",
+          "preset_id": 156,
+          "preset_bus_id": 156
+        },
+        {
+          "preset_name": "预置位157",
+          "preset_id": 157,
+          "preset_bus_id": 157
+        },
+        {
+          "preset_name": "预置位158",
+          "preset_id": 158,
+          "preset_bus_id": 158
+        }
+      ],
+      "camera_channel": "34020000001320000001"
+    },
+    {
+      "task_name": 54,
+      "alarm_upload": "https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour",
+      "camera_sip_id": "05741107011115434101",
+      "preset_algo": [
+        {
+          "preset_name": "预置位2",
+          "preset_id": 2,
+          "preset_bus_id": 2
+        },
+        {
+          "preset_name": "预置位3",
+          "preset_id": 3,
+          "preset_bus_id": 3
+        },
+        {
+          "preset_name": "预置位4",
+          "preset_id": 4,
+          "preset_bus_id": 4
+        },
+        {
+          "preset_name": "预置位5",
+          "preset_id": 5,
+          "preset_bus_id": 5
+        },
+        {
+          "preset_name": "预置位6",
+          "preset_id": 6,
+          "preset_bus_id": 6
+        },
+        {
+          "preset_name": "预置位7",
+          "preset_id": 7,
+          "preset_bus_id": 7
+        },
+        {
+          "preset_name": "预置位8",
+          "preset_id": 8,
+          "preset_bus_id": 8
+        },
+        {
+          "preset_name": "预置位9",
+          "preset_id": 9,
+          "preset_bus_id": 9
+        },
+        {
+          "preset_name": "预置位10",
+          "preset_id": 10,
+          "preset_bus_id": 10
+        },
+        {
+          "preset_name": "预置位11",
+          "preset_id": 11,
+          "preset_bus_id": 11
+        },
+        {
+          "preset_name": "预置位12",
+          "preset_id": 12,
+          "preset_bus_id": 12
+        },
+        {
+          "preset_name": "预置位13",
+          "preset_id": 13,
+          "preset_bus_id": 13
+        },
+        {
+          "preset_name": "预置位14",
+          "preset_id": 14,
+          "preset_bus_id": 14
+        },
+        {
+          "preset_name": "预置位15",
+          "preset_id": 15,
+          "preset_bus_id": 15
+        },
+        {
+          "preset_name": "预置位16",
+          "preset_id": 16,
+          "preset_bus_id": 16
+        },
+        {
+          "preset_name": "预置位17",
+          "preset_id": 17,
+          "preset_bus_id": 17
+        },
+        {
+          "preset_name": "预置位18",
+          "preset_id": 18,
+          "preset_bus_id": 18
+        },
+        {
+          "preset_name": "预置位19",
+          "preset_id": 19,
+          "preset_bus_id": 19
+        },
+        {
+          "preset_name": "预置位20",
+          "preset_id": 20,
+          "preset_bus_id": 20
+        },
+        {
+          "preset_name": "预置位21",
+          "preset_id": 21,
+          "preset_bus_id": 21
+        },
+        {
+          "preset_name": "预置位22",
+          "preset_id": 22,
+          "preset_bus_id": 22
+        },
+        {
+          "preset_name": "预置位23",
+          "preset_id": 23,
+          "preset_bus_id": 23
+        },
+        {
+          "preset_name": "预置位24",
+          "preset_id": 24,
+          "preset_bus_id": 24
+        },
+        {
+          "preset_name": "预置位25",
+          "preset_id": 25,
+          "preset_bus_id": 25
+        },
+        {
+          "preset_name": "预置位26",
+          "preset_id": 26,
+          "preset_bus_id": 26
+        },
+        {
+          "preset_name": "预置位27",
+          "preset_id": 27,
+          "preset_bus_id": 27
+        },
+        {
+          "preset_name": "预置位28",
+          "preset_id": 28,
+          "preset_bus_id": 28
+        },
+        {
+          "preset_name": "预置位29",
+          "preset_id": 29,
+          "preset_bus_id": 29
+        },
+        {
+          "preset_name": "预置位30",
+          "preset_id": 30,
+          "preset_bus_id": 30
+        },
+        {
+          "preset_name": "预置位31",
+          "preset_id": 31,
+          "preset_bus_id": 31
+        },
+        {
+          "preset_name": "预置位32",
+          "preset_id": 32,
+          "preset_bus_id": 32
+        },
+        {
+          "preset_name": "预置位33",
+          "preset_id": 33,
+          "preset_bus_id": 33
+        },
+        {
+          "preset_name": "预置位34",
+          "preset_id": 34,
+          "preset_bus_id": 34
+        },
+        {
+          "preset_name": "预置位35",
+          "preset_id": 35,
+          "preset_bus_id": 35
+        },
+        {
+          "preset_name": "预置位36",
+          "preset_id": 36,
+          "preset_bus_id": 36
+        },
+        {
+          "preset_name": "预置位37",
+          "preset_id": 37,
+          "preset_bus_id": 37
+        },
+        {
+          "preset_name": "预置位38",
+          "preset_id": 38,
+          "preset_bus_id": 38
+        },
+        {
+          "preset_name": "预置位39",
+          "preset_id": 39,
+          "preset_bus_id": 39
+        },
+        {
+          "preset_name": "预置位40",
+          "preset_id": 40,
+          "preset_bus_id": 40
+        },
+        {
+          "preset_name": "预置位41",
+          "preset_id": 41,
+          "preset_bus_id": 41
+        },
+        {
+          "preset_name": "预置位42",
+          "preset_id": 42,
+          "preset_bus_id": 42
+        },
+        {
+          "preset_name": "预置位43",
+          "preset_id": 43,
+          "preset_bus_id": 43
+        },
+        {
+          "preset_name": "预置位44",
+          "preset_id": 44,
+          "preset_bus_id": 44
+        },
+        {
+          "preset_name": "预置位45",
+          "preset_id": 45,
+          "preset_bus_id": 45
+        },
+        {
+          "preset_name": "预置位46",
+          "preset_id": 46,
+          "preset_bus_id": 46
+        },
+        {
+          "preset_name": "预置位47",
+          "preset_id": 47,
+          "preset_bus_id": 47
+        },
+        {
+          "preset_name": "预置位48",
+          "preset_id": 48,
+          "preset_bus_id": 48
+        },
+        {
+          "preset_name": "预置位49",
+          "preset_id": 49,
+          "preset_bus_id": 49
+        },
+        {
+          "preset_name": "预置位50",
+          "preset_id": 50,
+          "preset_bus_id": 50
+        },
+        {
+          "preset_name": "预置位51",
+          "preset_id": 51,
+          "preset_bus_id": 51
+        },
+        {
+          "preset_name": "预置位52",
+          "preset_id": 52,
+          "preset_bus_id": 52
+        },
+        {
+          "preset_name": "预置位53",
+          "preset_id": 53,
+          "preset_bus_id": 53
+        },
+        {
+          "preset_name": "预置位54",
+          "preset_id": 54,
+          "preset_bus_id": 54
+        },
+        {
+          "preset_name": "预置位55",
+          "preset_id": 55,
+          "preset_bus_id": 55
+        },
+        {
+          "preset_name": "预置位56",
+          "preset_id": 56,
+          "preset_bus_id": 56
+        },
+        {
+          "preset_name": "预置位57",
+          "preset_id": 57,
+          "preset_bus_id": 57
+        },
+        {
+          "preset_name": "预置位58",
+          "preset_id": 58,
+          "preset_bus_id": 58
+        },
+        {
+          "preset_name": "预置位59",
+          "preset_id": 59,
+          "preset_bus_id": 59
+        },
+        {
+          "preset_name": "预置位60",
+          "preset_id": 60,
+          "preset_bus_id": 60
+        },
+        {
+          "preset_name": "预置位61",
+          "preset_id": 61,
+          "preset_bus_id": 61
+        },
+        {
+          "preset_name": "预置位62",
+          "preset_id": 62,
+          "preset_bus_id": 62
+        },
+        {
+          "preset_name": "预置位63",
+          "preset_id": 63,
+          "preset_bus_id": 63
+        },
+        {
+          "preset_name": "预置位64",
+          "preset_id": 64,
+          "preset_bus_id": 64
+        },
+        {
+          "preset_name": "预置位65",
+          "preset_id": 65,
+          "preset_bus_id": 65
+        },
+        {
+          "preset_name": "预置位66",
+          "preset_id": 66,
+          "preset_bus_id": 66
+        },
+        {
+          "preset_name": "预置位67",
+          "preset_id": 67,
+          "preset_bus_id": 67
+        },
+        {
+          "preset_name": "预置位68",
+          "preset_id": 68,
+          "preset_bus_id": 68
+        },
+        {
+          "preset_name": "预置位69",
+          "preset_id": 69,
+          "preset_bus_id": 69
+        },
+        {
+          "preset_name": "预置位70",
+          "preset_id": 70,
+          "preset_bus_id": 70
+        },
+        {
+          "preset_name": "预置位71",
+          "preset_id": 71,
+          "preset_bus_id": 71
+        },
+        {
+          "preset_name": "预置位72",
+          "preset_id": 72,
+          "preset_bus_id": 72
+        },
+        {
+          "preset_name": "预置位73",
+          "preset_id": 73,
+          "preset_bus_id": 73
+        },
+        {
+          "preset_name": "预置位74",
+          "preset_id": 74,
+          "preset_bus_id": 74
+        },
+        {
+          "preset_name": "预置位75",
+          "preset_id": 75,
+          "preset_bus_id": 75
+        },
+        {
+          "preset_name": "预置位76",
+          "preset_id": 76,
+          "preset_bus_id": 76
+        },
+        {
+          "preset_name": "预置位77",
+          "preset_id": 77,
+          "preset_bus_id": 77
+        },
+        {
+          "preset_name": "预置位78",
+          "preset_id": 78,
+          "preset_bus_id": 78
+        },
+        {
+          "preset_name": "预置位79",
+          "preset_id": 79,
+          "preset_bus_id": 79
+        },
+        {
+          "preset_name": "预置位80",
+          "preset_id": 80,
+          "preset_bus_id": 80
+        },
+        {
+          "preset_name": "预置位81",
+          "preset_id": 81,
+          "preset_bus_id": 81
+        },
+        {
+          "preset_name": "预置位82",
+          "preset_id": 82,
+          "preset_bus_id": 82
+        },
+        {
+          "preset_name": "预置位83",
+          "preset_id": 83,
+          "preset_bus_id": 83
+        },
+        {
+          "preset_name": "预置位84",
+          "preset_id": 84,
+          "preset_bus_id": 84
+        },
+        {
+          "preset_name": "预置位85",
+          "preset_id": 85,
+          "preset_bus_id": 85
+        },
+        {
+          "preset_name": "预置位86",
+          "preset_id": 86,
+          "preset_bus_id": 86
+        },
+        {
+          "preset_name": "预置位87",
+          "preset_id": 87,
+          "preset_bus_id": 87
+        },
+        {
+          "preset_name": "预置位88",
+          "preset_id": 88,
+          "preset_bus_id": 88
+        },
+        {
+          "preset_name": "预置位89",
+          "preset_id": 89,
+          "preset_bus_id": 89
+        },
+        {
+          "preset_name": "预置位90",
+          "preset_id": 90,
+          "preset_bus_id": 90
+        },
+        {
+          "preset_name": "预置位91",
+          "preset_id": 91,
+          "preset_bus_id": 91
+        },
+        {
+          "preset_name": "预置位92",
+          "preset_id": 92,
+          "preset_bus_id": 92
+        },
+        {
+          "preset_name": "预置位93",
+          "preset_id": 93,
+          "preset_bus_id": 93
+        },
+        {
+          "preset_name": "预置位94",
+          "preset_id": 94,
+          "preset_bus_id": 94
+        },
+        {
+          "preset_name": "预置位95",
+          "preset_id": 95,
+          "preset_bus_id": 95
+        },
+        {
+          "preset_name": "预置位96",
+          "preset_id": 96,
+          "preset_bus_id": 96
+        },
+        {
+          "preset_name": "预置位97",
+          "preset_id": 97,
+          "preset_bus_id": 97
+        },
+        {
+          "preset_name": "预置位98",
+          "preset_id": 98,
+          "preset_bus_id": 98
+        },
+        {
+          "preset_name": "预置位99",
+          "preset_id": 99,
+          "preset_bus_id": 99
+        },
+        {
+          "preset_name": "预置位100",
+          "preset_id": 100,
+          "preset_bus_id": 100
+        },
+        {
+          "preset_name": "预置位101",
+          "preset_id": 101,
+          "preset_bus_id": 101
+        },
+        {
+          "preset_name": "预置位102",
+          "preset_id": 102,
+          "preset_bus_id": 102
+        },
+        {
+          "preset_name": "预置位103",
+          "preset_id": 103,
+          "preset_bus_id": 103
+        },
+        {
+          "preset_name": "预置位104",
+          "preset_id": 104,
+          "preset_bus_id": 104
+        },
+        {
+          "preset_name": "预置位105",
+          "preset_id": 105,
+          "preset_bus_id": 105
+        },
+        {
+          "preset_name": "预置位106",
+          "preset_id": 106,
+          "preset_bus_id": 106
+        },
+        {
+          "preset_name": "预置位107",
+          "preset_id": 107,
+          "preset_bus_id": 107
+        },
+        {
+          "preset_name": "预置位108",
+          "preset_id": 108,
+          "preset_bus_id": 108
+        },
+        {
+          "preset_name": "预置位109",
+          "preset_id": 109,
+          "preset_bus_id": 109
+        },
+        {
+          "preset_name": "预置位110",
+          "preset_id": 110,
+          "preset_bus_id": 110
+        },
+        {
+          "preset_name": "预置位111",
+          "preset_id": 111,
+          "preset_bus_id": 111
+        },
+        {
+          "preset_name": "预置位112",
+          "preset_id": 112,
+          "preset_bus_id": 112
+        },
+        {
+          "preset_name": "预置位113",
+          "preset_id": 113,
+          "preset_bus_id": 113
+        },
+        {
+          "preset_name": "预置位114",
+          "preset_id": 114,
+          "preset_bus_id": 114
+        },
+        {
+          "preset_name": "预置位115",
+          "preset_id": 115,
+          "preset_bus_id": 115
+        },
+        {
+          "preset_name": "预置位116",
+          "preset_id": 116,
+          "preset_bus_id": 116
+        },
+        {
+          "preset_name": "预置位117",
+          "preset_id": 117,
+          "preset_bus_id": 117
+        },
+        {
+          "preset_name": "预置位118",
+          "preset_id": 118,
+          "preset_bus_id": 118
+        },
+        {
+          "preset_name": "预置位119",
+          "preset_id": 119,
+          "preset_bus_id": 119
+        },
+        {
+          "preset_name": "预置位120",
+          "preset_id": 120,
+          "preset_bus_id": 120
+        },
+        {
+          "preset_name": "预置位121",
+          "preset_id": 121,
+          "preset_bus_id": 121
+        },
+        {
+          "preset_name": "预置位122",
+          "preset_id": 122,
+          "preset_bus_id": 122
+        },
+        {
+          "preset_name": "预置位123",
+          "preset_id": 123,
+          "preset_bus_id": 123
+        },
+        {
+          "preset_name": "预置位124",
+          "preset_id": 124,
+          "preset_bus_id": 124
+        },
+        {
+          "preset_name": "预置位125",
+          "preset_id": 125,
+          "preset_bus_id": 125
+        },
+        {
+          "preset_name": "预置位126",
+          "preset_id": 126,
+          "preset_bus_id": 126
+        },
+        {
+          "preset_name": "预置位127",
+          "preset_id": 127,
+          "preset_bus_id": 127
+        },
+        {
+          "preset_name": "预置位128",
+          "preset_id": 128,
+          "preset_bus_id": 128
+        },
+        {
+          "preset_name": "预置位129",
+          "preset_id": 129,
+          "preset_bus_id": 129
+        },
+        {
+          "preset_name": "预置位130",
+          "preset_id": 130,
+          "preset_bus_id": 130
+        },
+        {
+          "preset_name": "预置位131",
+          "preset_id": 131,
+          "preset_bus_id": 131
+        },
+        {
+          "preset_name": "预置位132",
+          "preset_id": 132,
+          "preset_bus_id": 132
+        },
+        {
+          "preset_name": "预置位133",
+          "preset_id": 133,
+          "preset_bus_id": 133
+        },
+        {
+          "preset_name": "预置位134",
+          "preset_id": 134,
+          "preset_bus_id": 134
+        },
+        {
+          "preset_name": "预置位135",
+          "preset_id": 135,
+          "preset_bus_id": 135
+        },
+        {
+          "preset_name": "预置位136",
+          "preset_id": 136,
+          "preset_bus_id": 136
+        },
+        {
+          "preset_name": "预置位137",
+          "preset_id": 137,
+          "preset_bus_id": 137
+        },
+        {
+          "preset_name": "预置位138",
+          "preset_id": 138,
+          "preset_bus_id": 138
+        },
+        {
+          "preset_name": "预置位139",
+          "preset_id": 139,
+          "preset_bus_id": 139
+        },
+        {
+          "preset_name": "预置位140",
+          "preset_id": 140,
+          "preset_bus_id": 140
+        },
+        {
+          "preset_name": "预置位141",
+          "preset_id": 141,
+          "preset_bus_id": 141
+        },
+        {
+          "preset_name": "预置位142",
+          "preset_id": 142,
+          "preset_bus_id": 142
+        },
+        {
+          "preset_name": "预置位143",
+          "preset_id": 143,
+          "preset_bus_id": 143
+        },
+        {
+          "preset_name": "预置位144",
+          "preset_id": 144,
+          "preset_bus_id": 144
+        },
+        {
+          "preset_name": "预置位145",
+          "preset_id": 145,
+          "preset_bus_id": 145
+        },
+        {
+          "preset_name": "预置位146",
+          "preset_id": 146,
+          "preset_bus_id": 146
+        },
+        {
+          "preset_name": "预置位147",
+          "preset_id": 147,
+          "preset_bus_id": 147
+        },
+        {
+          "preset_name": "预置位148",
+          "preset_id": 148,
+          "preset_bus_id": 148
+        },
+        {
+          "preset_name": "预置位149",
+          "preset_id": 149,
+          "preset_bus_id": 149
+        },
+        {
+          "preset_name": "预置位150",
+          "preset_id": 150,
+          "preset_bus_id": 150
+        },
+        {
+          "preset_name": "预置位151",
+          "preset_id": 151,
+          "preset_bus_id": 151
+        },
+        {
+          "preset_name": "预置位152",
+          "preset_id": 152,
+          "preset_bus_id": 152
+        },
+        {
+          "preset_name": "预置位153",
+          "preset_id": 153,
+          "preset_bus_id": 153
+        },
+        {
+          "preset_name": "预置位154",
+          "preset_id": 154,
+          "preset_bus_id": 154
+        },
+        {
+          "preset_name": "预置位155",
+          "preset_id": 155,
+          "preset_bus_id": 155
+        },
+        {
+          "preset_name": "预置位156",
+          "preset_id": 156,
+          "preset_bus_id": 156
+        }
+      ],
+      "camera_channel": "34020000001320000002"
+    },
+    {
+      "task_name": 54,
+      "alarm_upload": "https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour",
+      "camera_sip_id": "05741107011115434101",
+      "preset_algo": [
+        {
+          "preset_name": "预置位2",
+          "preset_id": 2,
+          "preset_bus_id": 2
+        },
+        {
+          "preset_name": "预置位3",
+          "preset_id": 3,
+          "preset_bus_id": 3
+        },
+        {
+          "preset_name": "预置位4",
+          "preset_id": 4,
+          "preset_bus_id": 4
+        },
+        {
+          "preset_name": "预置位5",
+          "preset_id": 5,
+          "preset_bus_id": 5
+        },
+        {
+          "preset_name": "预置位6",
+          "preset_id": 6,
+          "preset_bus_id": 6
+        },
+        {
+          "preset_name": "预置位7",
+          "preset_id": 7,
+          "preset_bus_id": 7
+        },
+        {
+          "preset_name": "预置位8",
+          "preset_id": 8,
+          "preset_bus_id": 8
+        },
+        {
+          "preset_name": "预置位9",
+          "preset_id": 9,
+          "preset_bus_id": 9
+        },
+        {
+          "preset_name": "预置位10",
+          "preset_id": 10,
+          "preset_bus_id": 10
+        },
+        {
+          "preset_name": "预置位11",
+          "preset_id": 11,
+          "preset_bus_id": 11
+        },
+        {
+          "preset_name": "预置位12",
+          "preset_id": 12,
+          "preset_bus_id": 12
+        },
+        {
+          "preset_name": "预置位13",
+          "preset_id": 13,
+          "preset_bus_id": 13
+        },
+        {
+          "preset_name": "预置位14",
+          "preset_id": 14,
+          "preset_bus_id": 14
+        },
+        {
+          "preset_name": "预置位15",
+          "preset_id": 15,
+          "preset_bus_id": 15
+        },
+        {
+          "preset_name": "预置位16",
+          "preset_id": 16,
+          "preset_bus_id": 16
+        },
+        {
+          "preset_name": "预置位17",
+          "preset_id": 17,
+          "preset_bus_id": 17
+        },
+        {
+          "preset_name": "预置位18",
+          "preset_id": 18,
+          "preset_bus_id": 18
+        },
+        {
+          "preset_name": "预置位19",
+          "preset_id": 19,
+          "preset_bus_id": 19
+        },
+        {
+          "preset_name": "预置位20",
+          "preset_id": 20,
+          "preset_bus_id": 20
+        },
+        {
+          "preset_name": "预置位21",
+          "preset_id": 21,
+          "preset_bus_id": 21
+        },
+        {
+          "preset_name": "预置位22",
+          "preset_id": 22,
+          "preset_bus_id": 22
+        },
+        {
+          "preset_name": "预置位23",
+          "preset_id": 23,
+          "preset_bus_id": 23
+        },
+        {
+          "preset_name": "预置位24",
+          "preset_id": 24,
+          "preset_bus_id": 24
+        },
+        {
+          "preset_name": "预置位25",
+          "preset_id": 25,
+          "preset_bus_id": 25
+        },
+        {
+          "preset_name": "预置位26",
+          "preset_id": 26,
+          "preset_bus_id": 26
+        },
+        {
+          "preset_name": "预置位27",
+          "preset_id": 27,
+          "preset_bus_id": 27
+        },
+        {
+          "preset_name": "预置位28",
+          "preset_id": 28,
+          "preset_bus_id": 28
+        },
+        {
+          "preset_name": "预置位29",
+          "preset_id": 29,
+          "preset_bus_id": 29
+        },
+        {
+          "preset_name": "预置位30",
+          "preset_id": 30,
+          "preset_bus_id": 30
+        },
+        {
+          "preset_name": "预置位31",
+          "preset_id": 31,
+          "preset_bus_id": 31
+        },
+        {
+          "preset_name": "预置位32",
+          "preset_id": 32,
+          "preset_bus_id": 32
+        },
+        {
+          "preset_name": "预置位33",
+          "preset_id": 33,
+          "preset_bus_id": 33
+        },
+        {
+          "preset_name": "预置位34",
+          "preset_id": 34,
+          "preset_bus_id": 34
+        },
+        {
+          "preset_name": "预置位35",
+          "preset_id": 35,
+          "preset_bus_id": 35
+        },
+        {
+          "preset_name": "预置位36",
+          "preset_id": 36,
+          "preset_bus_id": 36
+        },
+        {
+          "preset_name": "预置位37",
+          "preset_id": 37,
+          "preset_bus_id": 37
+        },
+        {
+          "preset_name": "预置位38",
+          "preset_id": 38,
+          "preset_bus_id": 38
+        },
+        {
+          "preset_name": "预置位39",
+          "preset_id": 39,
+          "preset_bus_id": 39
+        },
+        {
+          "preset_name": "预置位40",
+          "preset_id": 40,
+          "preset_bus_id": 40
+        },
+        {
+          "preset_name": "预置位41",
+          "preset_id": 41,
+          "preset_bus_id": 41
+        },
+        {
+          "preset_name": "预置位42",
+          "preset_id": 42,
+          "preset_bus_id": 42
+        },
+        {
+          "preset_name": "预置位43",
+          "preset_id": 43,
+          "preset_bus_id": 43
+        },
+        {
+          "preset_name": "预置位44",
+          "preset_id": 44,
+          "preset_bus_id": 44
+        },
+        {
+          "preset_name": "预置位45",
+          "preset_id": 45,
+          "preset_bus_id": 45
+        },
+        {
+          "preset_name": "预置位46",
+          "preset_id": 46,
+          "preset_bus_id": 46
+        },
+        {
+          "preset_name": "预置位47",
+          "preset_id": 47,
+          "preset_bus_id": 47
+        },
+        {
+          "preset_name": "预置位48",
+          "preset_id": 48,
+          "preset_bus_id": 48
+        },
+        {
+          "preset_name": "预置位49",
+          "preset_id": 49,
+          "preset_bus_id": 49
+        },
+        {
+          "preset_name": "预置位50",
+          "preset_id": 50,
+          "preset_bus_id": 50
+        },
+        {
+          "preset_name": "预置位51",
+          "preset_id": 51,
+          "preset_bus_id": 51
+        },
+        {
+          "preset_name": "预置位52",
+          "preset_id": 52,
+          "preset_bus_id": 52
+        },
+        {
+          "preset_name": "预置位53",
+          "preset_id": 53,
+          "preset_bus_id": 53
+        },
+        {
+          "preset_name": "预置位54",
+          "preset_id": 54,
+          "preset_bus_id": 54
+        }
+      ],
+      "camera_channel": "34020000001320000003"
+    }
+  ],
+  "message_id": 54,
+  "event": "/polling_task_config"
+}

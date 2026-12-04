@@ -1,0 +1,7 @@
+{
+  "meter_model_path": "/home/ztl/harbor_box_lab/models/meter_v10_rk3588.rknn",
+  "meter_pointer_model_path": "/home/ztl/harbor_box_lab/models/meter_pointer_v5_rk3588.rknn",
+  "box_open_model_path": "",
+  "broken_glass_model_path": "",
+  "platform": "rk3588"
+}

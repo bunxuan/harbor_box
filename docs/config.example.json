@@ -1,0 +1,22 @@
+{
+  "token": "REPLACE_ME",
+  "sip": "05741107011115434101",
+  "mqtt_username": "admin",
+  "mqtt_password": "",
+  "mqtt_ip": "10.200.200.72",
+  "mqtt_port": 8406,
+  "nvr_username": "admin",
+  "nvr_password": "CHANGE_ME",
+  "nvr_ip": "10.35.48.51",
+  "nvr_capture_width": 960,
+  "nvr_capture_height": 540,
+  "dwell_ms": 10000,
+  "max_retries": 3,
+  "clarity_threshold": 120,
+  "frame_pool_slots": 24,
+  "frame_pool_bytes": 524288,
+  "camera_config": "camera.json",
+  "model_config": "model.json",
+  "calibration_config": "calibration.json",
+  "standard_dir": "standard"
+}

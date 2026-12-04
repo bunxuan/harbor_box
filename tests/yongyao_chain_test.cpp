@@ -1,0 +1,423 @@
+// yongyao_chain_test.cpp — 永耀链独立测试（M1 协议 / M2 判定 / M3 采图 / 执行单元 / 全链路）
+//
+// 断言式测试, 与 demo(main.cpp 演示段) 解耦。运行: build/yongyao_test
+// 返回码: 0=全部通过, 1=存在失败(失败项逐条打印)。
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+
+#include "iotbox/iotbox.h"
+
+using namespace iotbox;
+using namespace std::chrono_literals;
+
+static int gPass = 0, gFail = 0;
+static void check(bool ok, const char* name) {
+    std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", name);
+    ok ? ++gPass : ++gFail;
+}
+static bool contains(const std::string& s, const std::string& sub) {
+    return s.find(sub) != std::string::npos;
+}
+static ByteBuffer toBytes(const std::string& s) {
+    ByteBuffer b;
+    b.data.assign(s.begin(), s.end());
+    return b;
+}
+
+// 假 NVR HTTP：只验证 NvrDevice 拼的 URL 和 JPEG 落槽，不碰真实网络。
+class FakeNvrHttp final : public INvrHttpClient {
+public:
+    std::string lastGet, lastPut;
+    bool get(const std::string& url, std::vector<std::uint8_t>& out) override {
+        lastGet = url;
+        out.assign({0xFF, 0xD8, 0xFF, 0xD9});   // 假 JPEG 头尾
+        return true;
+    }
+    bool put(const std::string& url) override {
+        lastPut = url;
+        return true;
+    }
+};
+
+// 构造永耀下发命令 JSON。
+//   chCount > 0: 复刻真实命令形状(通道数截断, 预置位数量取真实值 157/155/53)——协议测试用;
+//   chCount == 0: 单通道任务, 预置位编号 from..to —— 执行单元测试用。
+static std::string makeCommand(const char* msgId, int chCount, int from, int to) {
+    Json cmd = Json::object();
+    cmd["event"] = Json("/polling_task_config");
+    cmd["message_id"] = Json(msgId);
+    Json tasks = Json::array();
+    const char* chans[3] = {"34020000001320000001", "34020000001320000002", "34020000001320000003"};
+    const int counts[3] = {157, 155, 53};
+    if (chCount > 0) {
+        for (int i = 0; i < chCount && i < 3; ++i) {
+            Json t = Json::object();
+            t["task_name"] = Json(54);
+            t["alarm_upload"] = Json("https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour");
+            t["camera_sip_id"] = Json("05741107011115434101");
+            t["camera_channel"] = Json(chans[i]);
+            Json pa = Json::array();
+            for (int k = 0; k < counts[i]; ++k) {
+                Json p = Json::object();
+                p["preset_name"] = Json("预置位" + std::to_string(k + 2));
+                p["preset_id"] = Json(k + 2);
+                p["preset_bus_id"] = Json(k + 2);
+                pa.push_back(p);
+            }
+            t["preset_algo"] = pa;
+            tasks.push_back(t);
+        }
+    } else {
+        Json t = Json::object();
+        t["task_name"] = Json(54);
+        t["alarm_upload"] = Json("https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour");
+        t["camera_sip_id"] = Json("05741107011115434101");
+        t["camera_channel"] = Json(chans[0]);
+        Json pa = Json::array();
+        for (int sn = from; sn <= to; ++sn) {
+            Json p = Json::object();
+            p["preset_name"] = Json("预置位" + std::to_string(sn));
+            p["preset_id"] = Json(sn);
+            p["preset_bus_id"] = Json(sn);
+            pa.push_back(p);
+        }
+        t["preset_algo"] = pa;
+        tasks.push_back(t);
+    }
+    cmd["task_config"] = tasks;
+    return cmd.dump();
+}
+
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);            // 无缓冲: 崩溃时也能看到崩溃点
+    std::printf("======== YongYao chain test ========\n");
+
+    // ============ T1. 协议下行: 命令归一(真实 3 通道命令, 粘包/半包) ============
+    std::printf("-- T1 YongYaoCodec downlink normalization --\n");
+    {
+        YongYaoCodec codec;
+        const std::string doc = makeCommand("t1-54", 3, 0, 0);
+        const std::size_t half = doc.size() / 2;
+        Message m;
+        codec.feed(toBytes(doc.substr(0, half)));
+        check(!codec.decode(m), "T1.1 half packet: first half does not frame");
+        codec.feed(toBytes(doc.substr(half)));
+        check(codec.decode(m), "T1.2 second half: decoded 1 command");
+        check(m.type == MsgType::COMMAND && m.payload.topic == YongYaoCodec::TOPIC_CMD_INSPECTION,
+              "T1.3 normalized to cmd/inspection COMMAND");
+        Json& j = *m.payload.json;
+        check(j.at("task_count").asInt() == 3, "T1.4 task_count=3");
+        check(j["tasks"].size() == 3 &&
+              j["tasks"][0].at("presetCount").asInt() == 157 &&
+              j["tasks"][1].at("presetCount").asInt() == 155 &&
+              j["tasks"][2].at("presetCount").asInt() == 53,
+              "T1.5 3 channels preset counts 157/155/53");
+        Json& t0 = j["tasks"][0];
+        Json& ps = t0["presets"];
+        check(ps[0].at("presetName").asString("") == "预置位2" &&
+              ps[0].at("presetId").asInt() == 2,
+              "T1.6 first preset fields correct");
+        check(!codec.decode(m), "T1.7 buffer drained (no residual frame)");
+    }
+
+    // ============ T2. 协议下行: 未知事件透传 + 停止命令映射 ============
+    std::printf("-- T2 unknown event / stop command --\n");
+    {
+        YongYaoCodec codec;
+        Message m;
+        codec.feed(toBytes("{\"event\":\"/some_new_event\",\"x\":1}"));
+        check(codec.decode(m) && m.type == MsgType::EVENT &&
+              m.payload.topic == YongYaoCodec::TOPIC_EVT_YONGYAO,
+              "T2.1 unknown event -> evt/yongyao passthrough, not dropped");
+        codec.feed(toBytes("{\"event\":\"/polling_task_stop\"}"));
+        check(codec.decode(m) && m.type == MsgType::COMMAND &&
+              m.payload.topic == YongYaoCodec::TOPIC_CMD_INSPECTION_STOP,
+              "T2.2 /polling_task_stop -> cmd/inspection-stop");
+    }
+
+    // ============ T3. 协议上行: 归一报告 -> 永耀上报报文(以现役 inspection 为准, snake_case) ============
+    std::printf("-- T3 YongYaoCodec uplink encoding --\n");
+    {
+        InspectionJudge judge;
+        YyCalibration cal; cal.type = 2; cal.x1 = 500; cal.y1 = 400; cal.x2 = 560; cal.y2 = 460;
+        const YyJudgeResult r = judge.judge(
+            { {"KaiGuanOFF", 0.92f, 515, 415, 555, 455} }, cal, 10, 5);
+        JsonPtr rep = assembleYyReport("54", "05741107011115434101", "34020000001320000001",
+                                       "预置位2", 2, 2, 2, 1, 157, r, 1764490980000LL);
+        YongYaoCodec codec;
+        Message m;
+        m.type = MsgType::EVENT;
+        m.payload.topic = YongYaoCodec::TOPIC_EVT_REPORT;
+        m.payload.json = rep;
+        ByteBuffer out;
+        check(codec.encode(m, out), "T3.1 encode ok");
+        const std::string wire(reinterpret_cast<const char*>(out.data.data()), out.data.size());
+        // 上行格式以现役生产版 inspection assemble_report 为准: snake_case 原样透传
+        check(contains(wire, "\"task_name\":\"54\"") &&
+              contains(wire, "\"camera_sip_id\":\"05741107011115434101\"") &&
+              contains(wire, "\"camera_channel\":\"34020000001320000001\""),
+              "T3.2 task/device/channel fields (snake_case)");
+        check(contains(wire, "\"preset_total\":157") &&
+              contains(wire, "\"preset_task_success\":1") &&
+              contains(wire, "\"current_preset\":{\"preset_bus_id\":2,\"preset_id\":2,\"preset_name\":\"预置位2\"}"),
+              "T3.3 counter/preset fields");
+        check(contains(wire, "\"alarm_type\":\"SwitchValue\"") &&
+              contains(wire, "\"alarm_value\":\"开关关\"") &&
+              contains(wire, "\"alarm_time_stamp\":1764490980000"),
+              "T3.4 alarm item fields");
+        check(!contains(wire, "cameraSipId") && !contains(wire, "alarmItems"),
+              "T3.5 no camelCase leakage (matches production format)");
+    }
+
+    // ============ T4. 判定器: 匹配/换算/直判/替换表/死区/失败 ============
+    std::printf("-- T4 InspectionJudge --\n");
+    {
+        InspectionJudge judge;
+        YyCalibration cal; cal.type = 2; cal.x1 = 500; cal.y1 = 400; cal.x2 = 560; cal.y2 = 460;
+        YyJudgeResult r = judge.judge({ {"KaiGuanOFF", 0.9f, 515, 415, 555, 455} }, cal, 10, 5);
+        check(r.matched && r.alarmValue == "开关关", "T4.1 offset align + nearest match -> switch value");
+
+        cal.type = 1; cal.x1 = 200; cal.y1 = 300; cal.x2 = 320; cal.y2 = 420; cal.range = 300;
+        r = judge.judge({ {"YiBiao", 0.9f, 210, 310, 310, 410, 45.f} }, cal, 0, 0);
+        check(r.matched && r.alarmValue == "指针值: 150.00" &&
+              r.alarmType == std::string("MeterPointerValue"),
+              "T4.2 meter angle45/range300 -> 150.00");
+        r = judge.judge({ {"YiBiao", 0.9f, 210, 310, 310, 410, 12.f} }, cal, 0, 0);
+        check(r.matched && r.alarmValue == "指针值: 0.00", "T4.3 deadzone angle<15 -> 0.00");
+
+        cal.type = 2; cal.x1 = 500; cal.y1 = 400; cal.x2 = 560; cal.y2 = 460;
+        cal.range = 0; cal.replaceText = "KaiGuanOFF:开关处于分闸位置";
+        r = judge.judge({ {"KaiGuanOFF", 0.9f, 515, 415, 555, 455} }, cal, 0, 0);
+        check(r.matched && r.alarmValue == "开关关" &&
+              r.alarmDesc == "开关处于分闸位置",
+              "T4.4 replaceText overrides desc (value unchanged)");
+
+        YyCalibration door; door.type = 4;
+        r = judge.judge({ {"box_open", 0.9f, 1, 1, 2, 2} }, door, 0, 0);
+        check(r.matched && r.alarmValue == "检测到箱门打开" &&
+              r.alarmType == std::string("DoorOpen"), "T4.5 door open direct judge");
+        YyCalibration glass; glass.type = 5;
+        r = judge.judge({ {"broken", 0.9f, 1, 1, 2, 2} }, glass, 0, 0);
+        check(r.matched && r.alarmValue == "检测到门窗破碎" &&
+              r.alarmType == std::string("GlassBroken"),
+              "T4.6 glass broken direct judge (Python bug fixed)");
+        r = judge.judge({}, glass, 0, 0);
+        check(r.matched && r.alarmValue == "未检测到门窗破碎", "T4.7 no target -> not broken");
+
+        r = judge.judge({ {"KaiGuanOFF", 0.9f, 610, 510, 650, 550} }, cal, 0, 0);
+        check(!r.matched && r.alarmValue.empty(), "T4.8 distance >60px -> fail");
+    }
+
+    // ============ T5. 采图时序: 直接成功/失焦重试/持续模糊放弃/帧池纪律 ============
+    std::printf("-- T5 PresetCapturer over NvrDevice --\n");
+    {
+        DeviceManager reg;
+        auto dev = std::make_unique<NvrDevice>(8, 4096);
+        DeviceConfig dc; dc.id = 7001; dc.type = DeviceType::NVR; dc.name = "nvr-test";
+        dev->open(dc);
+        NvrDevice* raw = dev.get();
+        reg.registerDevice(std::move(dev));
+        const DeviceId id = dc.id;
+        DeviceControlService ctl; ctl.attach(&reg);
+
+        HikConfig cfg; cfg.dwellMs = 10;
+        PresetCapturer cap;
+        cap.attach(raw, &ctl, id, &raw->pool(), cfg);
+        raw->injectBlurryOnce(1, 3, 90.f);
+        for (int i = 0; i < 3; ++i) raw->injectBlurryOnce(1, 4, 60.f);
+
+        FrameHandle h; YyCaptureMeta meta;
+        check(cap.capturePreset(1, 2, h, meta) && meta.attempts == 1 && meta.clarity == 200.f,
+              "T5.1 normal preset passed in 1 attempt");
+        check(raw->pool().refsOf(h) == 1, "T5.2 frame handle refs=1");
+        raw->pool().release(h);
+        check(raw->pool().refsOf(h) == 0, "T5.3 released, refcount zero, back to pool");
+        FrameHandle h3;
+        check(cap.capturePreset(1, 3, h3, meta) && meta.attempts == 2 && meta.clarity == 200.f,
+              "T5.4 blurry retry: 2nd attempt ok");
+        raw->pool().release(h3);
+        check(!cap.capturePreset(1, 4, h, meta) && meta.attempts == 3,
+              "T5.5 persistently blurry: abandoned after 3");
+        check(cap.capturePreset(1, 5, h, meta) && h.epoch > h3.epoch,
+              "T5.6 slot reuse epoch increments (anti-ABA)");
+        raw->pool().release(h);
+        check(cap.goHome(1), "T5.7 go home preset 1");
+
+        // —— T5.8 真机 ISAPI 拼 URL / JPEG 落槽（假 HTTP，不碰真实 NVR） ——
+        FakeNvrHttp fake;
+        raw->setHttpClient(&fake);
+        raw->configureNvr("192.168.31.99", "admin", "pw", 1, 960, 540);
+        Json a = Json::object();
+        a["action"] = Json("gotoPreset");
+        a["channel"] = Json(static_cast<std::int64_t>(1));
+        a["presetSn"] = Json(static_cast<std::int64_t>(2));
+        check(raw->control(Command{}, makeJson(std::move(a))) == 0,
+              "T5.8 real control goto returns ok");
+        check(contains(fake.lastPut, "/ISAPI/ContentMgmt/PTZCtrlProxy/channels/1/presets/2/goto"),
+              "T5.9 goto URL uses local channel + preset");
+        FrameHandle jh; YyCaptureMeta jm;
+        check(raw->snapshot(1, 960, 540, jm, jh), "T5.10 real snapshot returns a frame");
+        check(contains(fake.lastGet, "/ISAPI/Streaming/channels/101/picture?videoResolutionWidth=960"),
+              "T5.11 picture URL uses channel*100+1 + resolution");
+        void* jp = raw->pool().map(jh);
+        const std::uint8_t* jb = static_cast<std::uint8_t*>(jp);
+        check(jb && jb[0] == 0xFF && jb[1] == 0xD8, "T5.12 JPEG bytes landed in frame slot");
+        raw->pool().release(jh);
+        raw->setHttpClient(nullptr);
+    }
+
+    // ============ T6. 执行单元(正式接线): 完整巡检 + 停止中止 + 总线/egress ============
+    std::printf("-- T6 Orchestrator yongyao full chain --\n");
+    {
+        MessageBus bus;
+        AuthService auth;
+        PresentationLayer layer;
+        JsonPtr cfgNoop;
+        layer.init(cfgNoop, &bus, &auth);
+        layer.codecs().add(std::make_shared<YongYaoCodec>());
+        auth.allowConnection(1);                 // 平台链路连接级信任(永耀下发不带 token)
+        RecordingHttpClient http;
+        layer.setHttpClient(&http);
+
+        DeviceManager devices;
+        auto dev = std::make_unique<NvrDevice>(8, 4096);
+        DeviceConfig dc; dc.id = 7002; dc.type = DeviceType::NVR; dc.name = "nvr-run";
+        dev->open(dc);
+        NvrDevice* raw = dev.get();
+        const DeviceId camId = dc.id;
+        devices.registerDevice(std::move(dev));
+        DeviceControlService control; control.attach(&devices);
+
+        HikConfig cfg; cfg.dwellMs = 25;          // 放慢时序, 保证停止注入时任务仍在跑
+        MockInspector ins;
+        raw->injectBlurryOnce(1, 3, 90.f);
+        for (int i = 0; i < 3; ++i) raw->injectBlurryOnce(1, 4, 60.f);
+
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        rt.init(prof.forPlatform(PlatformId::RK3588));
+        InspectionOrchestrator orch;
+        orch.configure(rt.profiles().orchestrator);
+        orch.init(rt);
+        // 永耀两单元: 采图(阻塞时序在自己的线程) + 推理(真机换 RKNN 实现)
+        YyCaptureUnit capUnit;
+        capUnit.configure(rt.profiles().stream);   // 单线程采图单元
+        capUnit.init(rt);
+        YyInferUnit infUnit;
+        infUnit.configure(rt.profiles().detect);    // 真机按 NPU 核数扩线程
+        infUnit.init(rt);
+        capUnit.attach(&devices, &control, camId, &raw->pool(), cfg, &orch);
+        infUnit.attach(&raw->pool(), &ins, &orch);
+        orch.attach(rt, nullptr, &bus, nullptr, nullptr, nullptr, nullptr);  // 永耀路径不用 stream/detect
+        orch.attachInspectionUnits(&capUnit, &infUnit);
+        orch.setReportToken("test-token");
+
+        YyCalibration c2; c2.type = 2; c2.x1 = 500; c2.y1 = 400; c2.x2 = 560; c2.y2 = 460;
+        orch.setCalibration(1, 2, c2);
+        YyCalibration c1; c1.type = 1; c1.x1 = 200; c1.y1 = 300; c1.x2 = 320; c1.y2 = 420; c1.range = 300;
+        orch.setCalibration(1, 3, c1);
+        YyCalibration c4; c4.type = 4;
+        orch.setCalibration(1, 5, c4);
+        YyCalibration c5; c5.type = 5;
+        orch.setCalibration(1, 6, c5);
+        ins.setScene(2, { {"KaiGuanOFF", 0.92f, 515, 415, 555, 455} });
+        ins.setScene(3, { {"YiBiao", 0.95f, 210, 310, 310, 410, 45.f} });
+        ins.setScene(5, { {"box_open", 0.90f, 100, 100, 200, 200} });
+
+        bus.subscribe("cmd/inspection", orch.inputQueue());
+        bus.subscribe("evt/inspection-report", [&](const Message& m) { layer.enqueueEgress(m); });
+        bus.subscribe("cmd/inspection-stop", [&](const Message&) { orch.requestStop(); });
+        capUnit.start();
+        infUnit.start();
+        orch.start();
+        layer.start();
+
+        // 第一轮: 完整巡检 5 预置位
+        ByteBuffer cmdRaw = toBytes(makeCommand("t6-run", 0, 2, 6));
+        layer.injectInbound(ProtocolId::MQTT, 1, cmdRaw);
+        std::this_thread::sleep_for(800ms);
+        const std::size_t round1 = orch.reportCount();
+        check(orch.processedCount() == 4 && round1 == 4, "T6.1 full run: 4/5 judged and reported (p4 abandoned)");
+
+        // 第二轮: 中途停止
+        cmdRaw = toBytes(makeCommand("t6-stop", 0, 2, 6));
+        layer.injectInbound(ProtocolId::MQTT, 1, cmdRaw);
+        std::this_thread::sleep_for(60ms);
+        {
+            Json stop = Json::object();
+            stop["event"] = Json("/polling_task_stop");
+            stop["message_id"] = Json("stop");
+            layer.injectInbound(ProtocolId::MQTT, 1, toBytes(stop.dump()));
+        }
+        std::this_thread::sleep_for(500ms);
+        check(orch.abortedCount() >= 1, "T6.2 stop command aborted remaining presets");
+        check(orch.reportCount() > round1, "T6.3 presets done before stop still reported");
+
+        // egress 全部发出: 永耀报告走 HTTP POST(alarm_upload), 不再占 MQTT 发送口
+        std::this_thread::sleep_for(100ms);
+        check(http.postCount() == orch.reportCount(), "T6.4 egress HTTP posts == reports (no loss)");
+        check(http.lastUrl == "https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour" &&
+              http.lastToken == "test-token",
+              "T6.5 egress target/token from command, not config default");
+        orch.stop();
+        infUnit.stop();
+        capUnit.stop();
+        layer.stop();
+    }
+
+    // ============ T7. L1 前置过滤/鉴权/字段归一 ============
+    std::printf("-- T7 L1 retain / topic / auth / normalization --\n");
+    {
+        // 7.1 数字 message_id -> 字符串; 数字 preset_bus_id -> 字符串
+        YongYaoCodec codec;
+        Message m;
+        codec.feed(toBytes(makeCommand("54", 0, 2, 2)));
+        check(codec.decode(m) && (*m.payload.json)["message_id"].asString("") == "54",
+              "T7.1 numeric message_id normalized to string");
+        check((*m.payload.json)["tasks"][0]["presets"][0]["presetBusId"].asString("") == "2",
+              "T7.2 preset_bus_id normalized to string (protocol says String)");
+
+        // 7.3 坏帧不递归: 一个坏对象 + 一条合法命令, 一次 decode 应跳过坏帧拿到命令
+        codec.feed(toBytes("{bad}"));
+        codec.feed(toBytes(makeCommand("t7", 0, 2, 2)));
+        check(codec.decode(m) && m.payload.topic == YongYaoCodec::TOPIC_CMD_INSPECTION,
+              "T7.3 bad frame skipped, next valid command decoded (no recursion)");
+
+        // 7.4 retain / 非订阅主题: 端点层直接丢弃
+        MqttEndpoint ep;
+        int got = 0;
+        ep.subscribeTopic("/mengbian/intelligent/");
+        ep.onReceive([&](ConnId, const std::string& t, const ByteBuffer&, bool) {
+            if (t.rfind("/mengbian/intelligent/", 0) == 0) ++got;
+        });
+        const ByteBuffer body = toBytes("{}");
+        check(!ep.deliver(1, "/mengbian/intelligent/0574", body, true) &&
+              ep.retainedDropped() == 1, "T7.4 retained message dropped");
+        check(!ep.deliver(1, "/other/topic", body, false) &&
+              ep.topicDropped() == 1, "T7.5 non-subscribed topic dropped");
+        check(ep.deliver(1, "/mengbian/intelligent/0574", body, false) && got == 1,
+              "T7.6 subscribed topic passes to L1");
+
+        // 7.7 鉴权: 未授权连接不进总线; 授权连接才进
+        MessageBus bus;
+        AuthService auth;
+        PresentationLayer layer;
+        JsonPtr cfgNoop;
+        layer.init(cfgNoop, &bus, &auth);
+        layer.codecs().add(std::make_shared<YongYaoCodec>());
+        auth.allowConnection(7);
+        std::size_t inbound = 0;
+        bus.subscribe("cmd/inspection-stop", [&](const Message&) { ++inbound; });
+        const ByteBuffer stop = toBytes("{\"event\":\"/polling_task_stop\"}");
+        layer.injectInbound(ProtocolId::MQTT, 8, stop);
+        check(inbound == 0, "T7.7 unauthorized connection dropped before bus");
+        layer.injectInbound(ProtocolId::MQTT, 7, stop);
+        check(inbound == 1, "T7.8 trusted connection published to bus");
+    }
+
+    std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);
+    return gFail ? 1 : 0;
+}

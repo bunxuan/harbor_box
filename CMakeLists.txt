@@ -1,0 +1,117 @@
+# CMakeLists.txt — RK3568/3588 边缘巡检盒子 框架源码
+# 目标: C++17, 仅标准库 + 线程库即可编译(硬件后端为软件仿真, 生产替换见 README)。
+#
+# 交叉编译瑞芯微(示例):
+#   cmake -B build-arm -DCMAKE_TOOLCHAIN_FILE=toolchain-aarch64.cmake \
+#         -DCMAKE_CXX_FLAGS="-mcpu=cortex-a76 -O2" && cmake --build build-arm
+cmake_minimum_required(VERSION 3.16)
+project(iotbox_arch LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+if(MSVC)
+    add_compile_options(/W4 /wd4100 /utf-8)
+else()
+    add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# 线程库(POSIX 下为 pthread)
+find_package(Threads REQUIRED)
+
+# 框架静态库: 除 main 外的全部实现
+add_library(iotbox STATIC
+    src/core/json.cpp
+    src/core/runtime.cpp
+    src/core/iotbox.cpp
+    src/config/app_config.cpp
+    src/driver/driver.cpp
+    src/presentation/presentation.cpp
+    src/presentation/curl_cli_http.cpp
+    src/business/yongyao_codec.cpp
+    src/business/inspection_judge.cpp
+    src/business/business.cpp
+    src/data/data.cpp
+)
+target_include_directories(iotbox PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(iotbox PUBLIC Threads::Threads)
+
+# 端到端演示可执行文件
+add_executable(iotbox_demo src/apps/main.cpp)
+target_link_libraries(iotbox_demo PRIVATE iotbox)
+
+# 实验室单通道真机入口(192.168.31.99 NVR / D1)
+add_executable(iotbox_lab src/apps/lab_main.cpp)
+target_link_libraries(iotbox_lab PRIVATE iotbox)
+
+# 统一 JSON 配置装载自检（不启动设备/线程）
+add_executable(iotbox_config_dump src/apps/config_dump.cpp)
+target_link_libraries(iotbox_config_dump PRIVATE iotbox)
+
+# 永耀链独立测试(断言式, 协议/判定/采图/执行单元/全链路)
+add_executable(yongyao_test tests/yongyao_chain_test.cpp)
+target_link_libraries(yongyao_test PRIVATE iotbox)
+
+# —— 可选: RK3588 真机回放（OpenCV + librknnrt）——
+# 只在 Linux/板端构建；Windows/无 RKNN 环境仍保留原 targets。
+option(IOTBOX_WITH_RKNN "Build RKNN replay on RK3588" ON)
+if(UNIX AND IOTBOX_WITH_RKNN)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(OPENCV4 QUIET opencv4)
+    endif()
+    # 独立的 offset 探针 + 可注入的 ECC 偏移实现：只依赖 OpenCV，不依赖 RKNN。
+    if(OPENCV4_FOUND)
+        add_library(iotbox_vision STATIC
+            src/vision/ecc_offset.cpp
+            src/vision/ecc_offset_estimator.cpp
+        )
+        target_include_directories(iotbox_vision PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${OPENCV4_INCLUDE_DIRS})
+        target_link_directories(iotbox_vision PUBLIC ${OPENCV4_LIBRARY_DIRS})
+        target_link_libraries(iotbox_vision PUBLIC iotbox ${OPENCV4_LIBRARIES})
+
+        add_executable(iotbox_offset_probe src/apps/offset_probe.cpp)
+        target_link_libraries(iotbox_offset_probe PRIVATE iotbox_vision)
+        message(STATUS "offset probe enabled: OpenCV ${OPENCV4_VERSION}")
+    else()
+        message(STATUS "offset probe skipped (OpenCV not found)")
+    endif()
+
+    find_path(RKNN_INCLUDE_DIR rknn_api.h
+              HINTS /tzr/rknn_model_zoo/3rdparty/rknpu2/include
+                    /usr/include /usr/local/include)
+    find_library(RKNN_LIBRARY rknnrt HINTS /usr/lib /usr/local/lib)
+
+    if(OPENCV4_FOUND AND RKNN_INCLUDE_DIR AND RKNN_LIBRARY)
+        add_library(iotbox_rknn STATIC src/vision/rknn_inspector.cpp)
+        target_include_directories(iotbox_rknn PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${OPENCV4_INCLUDE_DIRS}
+            ${RKNN_INCLUDE_DIR})
+        target_link_directories(iotbox_rknn PUBLIC ${OPENCV4_LIBRARY_DIRS})
+        target_link_libraries(iotbox_rknn PUBLIC iotbox_vision ${RKNN_LIBRARY})
+
+        add_executable(iotbox_replay src/apps/replay_main.cpp)
+        target_link_libraries(iotbox_replay PRIVATE iotbox iotbox_rknn)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
+            target_link_libraries(iotbox_replay PRIVATE stdc++fs)
+        endif()
+
+        # 生产巡检入口：统一读 config.json，真实 NVR + RKNN + HTTP 上报
+        add_executable(iotbox_inspect src/apps/inspect_main.cpp)
+        target_link_libraries(iotbox_inspect PRIVATE iotbox iotbox_rknn)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
+            target_link_libraries(iotbox_inspect PRIVATE stdc++fs)
+        endif()
+        message(STATUS "RKNN replay enabled: ${RKNN_LIBRARY}, OpenCV ${OPENCV4_VERSION}")
+    else()
+        message(STATUS "RKNN replay skipped (OpenCV=${OPENCV4_FOUND}, rknn_api=${RKNN_INCLUDE_DIR}, rknnrt=${RKNN_LIBRARY})")
+    endif()
+endif()

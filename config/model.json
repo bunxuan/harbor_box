@@ -1,0 +1,7 @@
+{
+  "meter_model_path": "/opt/main/models/meter_v11_rk3568.rknn",
+  "meter_pointer_model_path": "/opt/main/models/meter_pointer_v5_rk3568.rknn",
+  "box_open_model_path": "/opt/main/models/box_open_rk3568.rknn",
+  "broken_glass_model_path": "/opt/main/models/broken_glass_s_rk3568.rknn",
+  "platform": "rk3568"
+}

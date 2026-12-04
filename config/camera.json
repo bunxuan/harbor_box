@@ -1,0 +1,18 @@
+[
+  {
+    "businessChannel": "34020000001320000001",
+    "channel": 1
+  },
+  {
+    "businessChannel": "34020000001320000002",
+    "channel": 2
+  },
+  {
+    "businessChannel": "34020000001320000003",
+    "channel": 3
+  },
+  {
+    "businessChannel": "34020000001320000004",
+    "channel": 4
+  }
+]
