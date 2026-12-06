@@ -58,6 +58,15 @@ Detection unpackDetection(const Message& m) {
 void InspectionOrchestrator::init(RuntimeManager& rt) {
     rt_ = &rt;
     WorkerUnitBase::init(rt);                 // 建本单元输入队列
+    if (input_) {
+        // 背压丢弃: evt/yy-recognized 带帧句柄(报告出图用), 丢消息必须把帧还回池
+        input_->setDiscardHook([this](Task& t) {
+            if (t.payload.topic == "evt/yy-recognized") {
+                const FrameHandle h = unpackHandle(t);
+                if (h && framePool_) framePool_->release(h);
+            }
+        });
+    }
 }
 void InspectionOrchestrator::attach(RuntimeManager& rt, DeviceManager* dev, IMessageBus* bus,
                                     DeviceControlService* control) {
@@ -279,10 +288,12 @@ void InspectionOrchestrator::onCaptured(Task& t) {
 void InspectionOrchestrator::onRecognized(Task& t) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
     Json& p = *t.payload.json;
+    const FrameHandle fh = unpackHandle(t);               // 报告配图用, 本函数出口统一归还
+    auto releaseFrame = [&]() { if (fh && framePool_) framePool_->release(fh); };
     const std::string routeId = p.at("routeId").asString("");
     RouteContext* st = nullptr;
     for (auto& s : routes_) if (s.route.taskId == routeId) { st = &s; break; }
-    if (!running_ || !st) return;                      // 已停止/已换任务 -> 丢弃, 不上报
+    if (!running_ || !st) { releaseFrame(); return; }     // 已停止/已换任务 -> 丢弃, 不上报
 
     const int sn = static_cast<int>(p.at("presetSn").asInt());
     const int ch = static_cast<int>(p.at("channel").asInt(st->route.localChannel));
@@ -305,6 +316,9 @@ void InspectionOrchestrator::onRecognized(Task& t) {
 
     // —— 逐业务点判定 + 上报: 同一帧/同一 ECC 偏移, 各自查自己的标定框 ——
     Json& pts = p["points"];
+    // 配图缓存: 未命中的点共用同一张"无框整帧", 只编一次 JPEG(命中点各自画框)
+    std::string plainB64;
+    bool plainDone = false;
     for (std::size_t k = 0; k < pts.size(); ++k) {
         const int bus = static_cast<int>(pts[k].at("busId").asInt(sn));
         const std::string name = pts[k].at("name").asString("预置位" + std::to_string(bus));
@@ -319,6 +333,23 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         const YyJudgeResult r = judge_.judge(recs, it->second,
                                              static_cast<float>(dx), static_cast<float>(dy));
 
+        // —— 报告配图(同 Python: 整帧标注图, 不是 ROI 切片) ——
+        //   命中: 画命中框 + 判决文案; 未命中: 整帧原图(Python assemble_failure_report 同口径)
+        std::string imgB64;
+        if (imageEncoder_ && fh && framePool_) {
+            if (r.hasBox) {
+                imageEncoder_->encode(fh, *framePool_, true, r.bx1, r.by1, r.bx2, r.by2,
+                                      r.alarmDesc, imgB64);
+            } else {
+                if (!plainDone) {
+                    plainDone = true;
+                    imageEncoder_->encode(fh, *framePool_, false, 0.f, 0.f, 0.f, 0.f,
+                                          std::string(), plainB64);
+                }
+                imgB64 = plainB64;
+            }
+        }
+
         ++st->judged;
         ++processedCount_;
         ++reportCount_;
@@ -329,7 +360,8 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         JsonPtr rep = assembleYyReport(st->route.taskName, st->route.sipId, st->route.channel,
                                        name, sn, bus, it->second.type,
                                        static_cast<int>(st->judged),
-                                       static_cast<int>(st->route.pointTotal), r, nowMs);
+                                       static_cast<int>(st->route.pointTotal), r, nowMs,
+                                       imgB64);
         Message ev;
         ev.type = MsgType::EVENT;
         ev.origin = ProtocolId::MQTT;
@@ -338,10 +370,11 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
         ev.egressToken = reportToken_;
         if (bus_) bus_->publish(ev);
-        std::printf("[p%d] judged: %s -> reported (%zu/%zu)\n", bus, r.alarmType.c_str(),
-                    st->judged, st->route.pointTotal);
+        std::printf("[p%d] judged: %s -> reported (%zu/%zu) img=%zuB\n", bus, r.alarmType.c_str(),
+                    st->judged, st->route.pointTotal, imgB64.size());
     }
 
+    releaseFrame();                                    // 该预置位所有业务点判完, 帧归池
     markDone(routeId);
 }
 
@@ -384,9 +417,11 @@ void InspectionOrchestrator::requestStop() {
 // ==================================================================
 void PresetCapturer::attach(IPresetCamera* cam, IDeviceControlService* ctl, DeviceId cameraId,
                             FrameBlockPool* pool, const HikConfig& cfg,
-                            IOffsetEstimator* offset) {
+                            IOffsetEstimator* offset,
+                            IClarityEstimator* clarity) {
     cam_ = cam; ctl_ = ctl; cameraId_ = cameraId; pool_ = pool; cfg_ = cfg;
     offset_ = offset;
+    clarity_ = clarity;
 }
 
 bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
@@ -406,11 +441,14 @@ bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
         if (!cam_->snapshot(channel, cfg_.captureWidth, cfg_.captureHeight, meta, fh)) {
             continue;
         }
+        // 清晰度: 真机设备侧拿不到, 由 vision 层按 Python get_img_clarity 口径补算
+        //   (灰度 -> 四边各去 20% -> Laplacian(CV_64F).var())，门限仍是 cfg.clarityThreshold。
+        if (clarity_ && pool_ && cfg_.clarityThreshold > 0.f) {
+            float score = meta.clarity;
+            if (clarity_->estimate(fh, *pool_, score)) meta.clarity = score;
+        }
+        // 同 Python: 第 maxRetries 次仍糊也照用（不丢点），只在中间轮次重拍。
         if (meta.clarity >= cfg_.clarityThreshold || attempt == cfg_.maxRetries) {
-            if (meta.clarity < cfg_.clarityThreshold) {           // 最后一次仍不达标 -> 丢帧
-                if (pool_) pool_->release(fh);
-                return false;
-            }
             // 标准图 ECC 偏移：抓到清晰帧后算一次，写回 meta 供 judge 扣减。
             if (offset_ && !standardImagePath.empty()) {
                 float dx = 0.f, dy = 0.f;
@@ -424,6 +462,10 @@ bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
             }
             out = fh;
             ++captured_;
+            if (meta.clarity < cfg_.clarityThreshold)
+                std::printf("[capture] preset %d last attempt clarity %.0f < %.0f, use anyway (same as python)\n",
+                            presetSn, static_cast<double>(meta.clarity),
+                            static_cast<double>(cfg_.clarityThreshold));
             return true;
         }
         if (pool_) pool_->release(fh);                            // 模糊帧归池, 再拍
@@ -446,14 +488,15 @@ bool PresetCapturer::goHome(int channel) {
 void YyCaptureUnit::attach(DeviceManager* devices, IDeviceControlService* ctl, DeviceId cameraId,
                            FrameBlockPool* pool, const HikConfig& cfg,
                            InspectionOrchestrator* orch,
-                           IOffsetEstimator* offset) {
+                           IOffsetEstimator* offset,
+                           IClarityEstimator* clarity) {
     orch_ = orch;
     pool_ = pool;
     IPresetCamera* cam = nullptr;
     if (devices) cam = dynamic_cast<IPresetCamera*>(devices->find(cameraId));
     if (!cam) std::printf("[capture] device %llu has no preset camera capability\n",
                           static_cast<unsigned long long>(cameraId));
-    capturer_.attach(cam, ctl, cameraId, pool, cfg, offset);
+    capturer_.attach(cam, ctl, cameraId, pool, cfg, offset, clarity);
 }
 
 void YyCaptureUnit::handleNow(Task& t) {
@@ -544,7 +587,7 @@ void YyInferUnit::handleNow(Task& t) {
 
     std::vector<YyRecognition> recs;
     if (inspector_ && pool_ && fh) inspector_->recognize(ch, sn, fh, *pool_, recs);
-    if (fh && pool_) pool_->release(fh);          // 帧用完归池(引用计数归零)
+    // 帧不在这里归还: 报告要画框出图, 句柄随 evt/yy-recognized 转交编排者, 由它统一 release。
 
     // 识别框保持原始(抓图域)坐标: 偏移只在 judge 里扣一次, 避免双重平移
     Task ev;
@@ -571,7 +614,13 @@ void YyInferUnit::handleNow(Task& t) {
     }
     r["recs"] = arr;
     ev.payload.json = makeJson(std::move(r));
-    if (orch_) orch_->post(ev);
+    if (fh) packHandle(ev, fh);                   // 帧所有权转移给编排者(出图后释放)
+    if (orch_) {
+        const int posted = orch_->post(ev);
+        if (posted != 0 && fh && pool_) pool_->release(fh);   // 编排者队列满: 自己归还
+    } else if (fh && pool_) {
+        pool_->release(fh);
+    }
 }
 
 // ==================================================================

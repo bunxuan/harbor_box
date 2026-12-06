@@ -70,12 +70,25 @@ if(UNIX AND IOTBOX_WITH_RKNN)
         add_library(iotbox_vision STATIC
             src/vision/ecc_offset.cpp
             src/vision/ecc_offset_estimator.cpp
+            src/vision/frame_image.cpp
         )
         target_include_directories(iotbox_vision PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${OPENCV4_INCLUDE_DIRS})
         target_link_directories(iotbox_vision PUBLIC ${OPENCV4_LIBRARY_DIRS})
         target_link_libraries(iotbox_vision PUBLIC iotbox ${OPENCV4_LIBRARIES})
+
+        # 报告配图的中文文案需要 opencv_contrib 的 freetype(板端不一定装)：
+        # 找到就用 FreeType2 画红底白字，找不到只画框，不阻断构建。
+        find_path(OPENCV_FREETYPE_INCLUDE opencv2/freetype.hpp HINTS ${OPENCV4_INCLUDE_DIRS})
+        find_library(OPENCV_FREETYPE_LIB opencv_freetype HINTS ${OPENCV4_LIBRARY_DIRS})
+        if(OPENCV_FREETYPE_INCLUDE AND OPENCV_FREETYPE_LIB)
+            target_compile_definitions(iotbox_vision PUBLIC IOTBOX_HAVE_FREETYPE=1)
+            target_link_libraries(iotbox_vision PUBLIC ${OPENCV_FREETYPE_LIB})
+            message(STATUS "report image text enabled: ${OPENCV_FREETYPE_LIB}")
+        else()
+            message(STATUS "report image text disabled (opencv_freetype not found), box only")
+        endif()
 
         add_executable(iotbox_offset_probe src/apps/offset_probe.cpp)
         target_link_libraries(iotbox_offset_probe PRIVATE iotbox_vision)

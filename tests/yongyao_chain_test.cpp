@@ -170,6 +170,16 @@ int main() {
               "T3.4 alarm item fields");
         check(!contains(wire, "cameraSipId") && !contains(wire, "alarmItems"),
               "T3.5 no camelCase leakage (matches production format)");
+
+        // 报告配图: 传了 base64 就原样透传, 没传(无出图能力)回落占位串
+        JsonPtr withImg = assembleYyReport("54", "sip", "ch", "预置位2", 2, 2, 2, 1, 1, r,
+                                           1764490980000LL, "/9j/AAAA");
+        check((*withImg)["result"][0].at("image").asString("") == "/9j/AAAA",
+              "T3.6 image base64 passthrough");
+        JsonPtr noImg = assembleYyReport("54", "sip", "ch", "预置位2", 2, 2, 2, 1, 1, r,
+                                          1764490980000LL);
+        check((*noImg)["result"][0].at("image").asString("") == "PHOTO_BASE64_SLICE",
+              "T3.7 no encoder -> placeholder kept");
     }
 
     // ============ T4. 判定器: 匹配/换算/直判/替换表/死区/失败 ============
@@ -207,11 +217,14 @@ int main() {
         r = judge.judge({}, glass, 0, 0);
         check(r.matched && r.alarmValue == "未检测到门窗破碎", "T4.7 no target -> not broken");
 
+        r = judge.judge({ {"KaiGuanOFF", 0.9f, 515, 415, 555, 455} }, cal, 0, 0);
+        check(r.matched && r.hasBox && r.bx1 == 515 && r.by2 == 455,
+              "T4.9 matched box kept for report image (current-frame coords)");
         r = judge.judge({ {"KaiGuanOFF", 0.9f, 610, 510, 650, 550} }, cal, 0, 0);
         check(!r.matched && r.alarmValue.empty(), "T4.8 distance >60px -> fail");
     }
 
-    // ============ T5. 采图时序: 直接成功/失焦重试/持续模糊放弃/帧池纪律 ============
+    // ============ T5. 采图时序: 直接成功/失焦重试/持续模糊照用/帧池纪律 ============
     std::printf("-- T5 PresetCapturer over NvrDevice --\n");
     {
         DeviceManager reg;
@@ -239,8 +252,10 @@ int main() {
         check(cap.capturePreset(1, 3, h3, meta) && meta.attempts == 2 && meta.clarity == 200.f,
               "T5.4 blurry retry: 2nd attempt ok");
         raw->pool().release(h3);
-        check(!cap.capturePreset(1, 4, h, meta) && meta.attempts == 3,
-              "T5.5 persistently blurry: abandoned after 3");
+        // Python 口径: 第 3 次仍糊也照用(不丢点), 只在中间轮次重拍
+        check(cap.capturePreset(1, 4, h, meta) && meta.attempts == 3 && meta.clarity < 120.f,
+              "T5.5 persistently blurry: 3rd attempt used anyway (python parity)");
+        raw->pool().release(h);
         check(cap.capturePreset(1, 5, h, meta) && h.epoch > h3.epoch,
               "T5.6 slot reuse epoch increments (anti-ABA)");
         raw->pool().release(h);

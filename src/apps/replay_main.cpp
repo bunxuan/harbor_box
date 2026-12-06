@@ -18,6 +18,7 @@
 #include "iotbox/iotbox.h"
 #include "iotbox/config/app_config.h"
 #include "iotbox/vision/ecc_offset_estimator.h"
+#include "iotbox/vision/frame_image.h"
 #include "iotbox/vision/rknn_inspector.h"
 
 #include <algorithm>
@@ -288,6 +289,8 @@ int main(int argc, char** argv) {
     // 一个采集单元只服务一条本地通道；这里按回放里出现的最大通道号建 N 个，
     // 共享同一个 ReplayNvrDevice/FrameBlockPool（设备内部 current_[channel] 已按通道隔离）。
     EccOffsetEstimator offsetEstimator;
+    ReportImageEncoder imageEncoder;         // 报告配图: 与生产同口径出真图, 便于验证 image 字段
+    orch.setImageEncoder(&imageEncoder);
     int maxLocal = 1;
     for (const auto& ch : chosen) maxLocal = std::max(maxLocal, localChannelOf(ch.first, cameraMap));
     std::vector<std::unique_ptr<YyCaptureUnit>> caps;
@@ -311,8 +314,19 @@ int main(int argc, char** argv) {
     bus.subscribe("cmd/inspection", orch.inputQueue());
     bus.subscribe("evt/inspection-report", [&](const Message& m) {
         ++reports;
-        std::printf("[replay report] %s\n",
-                    m.payload.json ? m.payload.json->dump().c_str() : "{}");
+        // base64 配图一条上百 KB: 默认打摘要(长度), IOTBOX_PRINT_REPORT=1 才转全文
+        const std::string dump = m.payload.json ? m.payload.json->dump() : std::string("{}");
+        if (std::getenv("IOTBOX_PRINT_REPORT")) {
+            std::printf("[replay report] %s\n", dump.c_str());
+        } else {
+            std::size_t imgLen = 0;
+            if (m.payload.json
+                && (*m.payload.json)["result"].isArray()
+                && (*m.payload.json)["result"].size() > 0) {
+                imgLen = (*m.payload.json)["result"][0].at("image").asString("").size();
+            }
+            std::printf("[replay report] %zu bytes, image=%zu chars\n", dump.size(), imgLen);
+        }
     });
 
     for (auto& c : caps) c->start();

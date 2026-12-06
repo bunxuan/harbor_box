@@ -100,7 +100,12 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
     if (cal.type == 4) {
         bool open = false;
         for (const auto& rec : recognitions)
-            if (rec.cls == "box_open") { open = true; break; }
+            if (rec.cls == "box_open") {
+                open = true;
+                r.hasBox = true;
+                r.bx1 = rec.x1; r.by1 = rec.y1; r.bx2 = rec.x2; r.by2 = rec.y2;
+                break;
+            }
         r.matched    = true;                            // 直判类总能给出结论
         r.alarmValue = open ? "检测到箱门打开" : "未检测到箱门打开";
         r.alarmDesc  = r.alarmValue;
@@ -112,7 +117,12 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
     if (cal.type == 5) {
         bool broken = false;
         for (const auto& rec : recognitions)
-            if (rec.cls == "broken") { broken = true; break; }
+            if (rec.cls == "broken") {
+                broken = true;
+                r.hasBox = true;
+                r.bx1 = rec.x1; r.by1 = rec.y1; r.bx2 = rec.x2; r.by2 = rec.y2;
+                break;
+            }
         r.matched    = true;
         r.alarmValue = broken ? "检测到门窗破碎" : "未检测到门窗破碎";
         r.alarmDesc  = r.alarmValue;
@@ -138,6 +148,9 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
     }
 
     r.matched    = true;
+    // 画框用"当前帧坐标"的原始识别框（未减 offset）：offset 只是比对用的对齐量
+    r.hasBox = true;
+    r.bx1 = best->x1; r.by1 = best->y1; r.bx2 = best->x2; r.by2 = best->y2;
     r.alarmValue = convertReadResult(best->cls, best->angle, cal.range);
     r.alarmDesc  = convertReadResultDesc(best->cls, best->angle, cal.range, cal.replaceText);
     return r;
@@ -153,7 +166,7 @@ JsonPtr assembleYyReport(const std::string& taskName,
                          int calType, int success, int total,
                          const YyJudgeResult& r,
                          std::int64_t tsMs,
-                         const char* imageTag) {
+                         const std::string& imageB64) {
     Json items = Json::array();
     Json a = Json::object();
     a["alarm_type"]  = Json(r.alarmType);
@@ -163,7 +176,7 @@ JsonPtr assembleYyReport(const std::string& taskName,
 
     Json it = Json::object();
     it["alarm_time_stamp"] = Json(tsMs);
-    it["image"]            = Json(imageTag);
+    it["image"]            = Json(imageB64.empty() ? std::string("PHOTO_BASE64_SLICE") : imageB64);
     it["alarm_item"]       = items;
     Json results = Json::array();
     results.push_back(it);

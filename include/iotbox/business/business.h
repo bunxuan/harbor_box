@@ -72,6 +72,8 @@ enum class InspPhase { IDLE, MOVING, CAPTURING, DETECTING, DONE };
 class DeviceControlService;
 class YyCaptureUnit;
 class YyInferUnit;
+class IReportImageEncoder;   // 定义在下方(纯接口), 编排者只持指针
+class IClarityEstimator;
 
 // ————————————————————————————————————————————————
 //  上层 · 编排者(单线程 actor)
@@ -97,6 +99,7 @@ public:
     void setStandardRoot(const std::string& root) { standardRoot_ = root; }
     void setChannelMap(const std::string& businessChannel, int localChannel);  // camera.json 映射
     void setReportToken(const std::string& t) { reportToken_ = t; }
+    void setImageEncoder(IReportImageEncoder* e) { imageEncoder_ = e; }        // 报告配图(可空)
     void requestStop();                                   // cmd/inspection-stop 直通置位(低延迟)
     std::size_t reportCount()    const { return reportCount_; }
     std::size_t processedCount() const { return processedCount_; }
@@ -152,6 +155,7 @@ private:
     YyInferUnit*   inferUnit_ = nullptr;   // 推理单元: IInspector(仿真 Mock/真机 RKNN)
     FrameBlockPool* framePool_ = nullptr;  // 帧池(从推理单元取, 仅用于释放陈旧帧)
     InspectionJudge judge_;                // 判定: 距离匹配/直判/读数换算(无状态纯函数)
+    IReportImageEncoder* imageEncoder_ = nullptr;   // 报告配图: 空则 image 回落占位串
     std::unordered_map<std::string, YyCalibration> calibrations_;   // 标定表: key="本地通道:busId"
     std::map<std::string, int> channelMap_;                          // 业务通道 -> 本地通道
     std::string                standardRoot_;                        // standardImg 标签根目录
@@ -170,6 +174,24 @@ private:
 };
 
 // ————————————————————————————————————————————————
+//  图像质量 / 报告配图 的可插拔接口(纯接口, 实现在 vision 层用 OpenCV)
+//  放在业务头里是为了让 iotbox 核心库不依赖 OpenCV: 没有实现时清晰度沿用设备给的
+//  meta.clarity、报告 image 回落占位串, 链路照跑。
+// ————————————————————————————————————————————————
+class IClarityEstimator {                          // 清晰度: 灰度中心裁剪 -> Laplacian 方差
+public:
+    virtual ~IClarityEstimator() = default;
+    virtual bool estimate(const FrameHandle& frame, FrameBlockPool& pool, float& score) = 0;
+};
+class IReportImageEncoder {                        // 报告配图: 整帧(可画框+文案) -> JPEG q85 -> base64
+public:
+    virtual ~IReportImageEncoder() = default;
+    virtual bool encode(const FrameHandle& frame, FrameBlockPool& pool,
+                        bool hasBox, float x1, float y1, float x2, float y2,
+                        const std::string& text, std::string& outBase64) = 0;
+};
+
+// ————————————————————————————————————————————————
 //  预置位抓拍时序(设备能力之上, 不持有相机实现)
 //  goto 经 DeviceControlService 串行下发, snapshot 走 IPresetCamera;
 //  清晰度不达标释放帧并重试, 成功帧 refs=1 交给调用方。
@@ -180,7 +202,8 @@ class PresetCapturer {
 public:
     void attach(IPresetCamera* cam, IDeviceControlService* ctl, DeviceId cameraId,
                 FrameBlockPool* pool, const HikConfig& cfg,
-                IOffsetEstimator* offset = nullptr);
+                IOffsetEstimator* offset = nullptr,
+                IClarityEstimator* clarity = nullptr);
     bool capturePreset(int channel, int presetSn, FrameHandle& out, YyCaptureMeta& meta,
                        const std::string& standardImagePath = std::string());
     bool goHome(int channel);
@@ -192,6 +215,7 @@ private:
     FrameBlockPool*        pool_ = nullptr;
     HikConfig              cfg_;
     IOffsetEstimator*      offset_ = nullptr;
+    IClarityEstimator*     clarity_ = nullptr;
     std::size_t            captured_ = 0;
 };
 
@@ -208,7 +232,8 @@ public:
     void   attach(DeviceManager* devices, IDeviceControlService* ctl, DeviceId cameraId,
                   FrameBlockPool* pool, const HikConfig& cfg,
                   InspectionOrchestrator* orch,
-                  IOffsetEstimator* offset = nullptr);
+                  IOffsetEstimator* offset = nullptr,
+                  IClarityEstimator* clarity = nullptr);
     void   handleNow(Task& t) override;                 // cmd/yy-run
     void   requestAbort() { abortReq_.store(true); }    // 最新任务覆盖旧任务 / 停止
     void   setEpoch(std::uint32_t e) { epoch_.store(e); } // 任务代数: 队列里更老的 Route 直接丢弃
@@ -227,7 +252,8 @@ private:
 // ————————————————————————————————————————————————
 //  永耀推理单元(单线程; 真机按 NPU 核数扩线程, 同 DetectUnit 路线)
 //  输入 cmd/yy-infer {routeId,presetSn,channel,dx,dy,points[...]} + bytes=FrameHandle
-//  -> IInspector 识别一次(不做平移, 偏移由 judge 扣一次) -> release 帧 -> post evt/yy-recognized 回编排者。
+//  -> IInspector 识别一次(不做平移, 偏移由 judge 扣一次) -> post evt/yy-recognized 回编排者,
+//     帧句柄随消息转交(报告要画框出图), 由编排者判完全部业务点后 release。
 // ————————————————————————————————————————————————
 class YyInferUnit final : public WorkerUnitBase {
 public:

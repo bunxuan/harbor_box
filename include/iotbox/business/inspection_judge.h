@@ -49,6 +49,9 @@ struct YyJudgeResult {
     std::string alarmType;          // 永耀 alarm_type：MeterPointerValue 等
     std::string alarmValue;         // 读数/状态（如 "开关关" / "指针值: 150.00"）
     std::string alarmDesc;          // 描述文案
+    // 命中框（当前帧像素坐标，即已减 offset 的框再回加上去前的原始识别框），供报告配图画框。
+    bool  hasBox = false;
+    float bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
 };
 
 class InspectionJudge {
@@ -74,7 +77,8 @@ private:
 };
 
 // —— 归一报告组装（snake_case，字段同 Python assemble_report；failure 时 value/desc 留空）——
-//   imageTag 仅作占位（M2 仿真无真实帧；M3 换成 FramePostprocessor::slice 的 base64）。
+//   imageB64 为整帧标注图的 JPEG base64（Python compress_frame(boxed_img) 同口径）；
+//   传空表示本环境没有出图能力，回落占位串 PHOTO_BASE64_SLICE。
 JsonPtr assembleYyReport(const std::string& taskName,
                          const std::string& cameraSipId,
                          const std::string& cameraChannel,
@@ -82,7 +86,7 @@ JsonPtr assembleYyReport(const std::string& taskName,
                          int calType, int success, int total,
                          const YyJudgeResult& r,
                          std::int64_t tsMs,
-                         const char* imageTag = "PHOTO_BASE64_SLICE");
+                         const std::string& imageB64 = std::string());
 
 // —— 推理接口：仿真用 MockInspector，真机接 DetectUnit/RKNN ——
 // 坐标约定：识别框为"标准图"像素坐标；调用方按抓图元数据里的云台回差 offset 平移后交判定器。

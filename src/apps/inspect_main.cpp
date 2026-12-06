@@ -11,6 +11,7 @@
 // 生产推理走真实 NVR 抓图；NvrDevice 的合成帧不是 JPEG/BGR，不能喂 RKNN。
 #include "iotbox/config/app_config.h"
 #include "iotbox/vision/ecc_offset_estimator.h"
+#include "iotbox/vision/frame_image.h"
 #include "iotbox/iotbox.h"
 #include "iotbox/vision/rknn_inspector.h"
 
@@ -166,13 +167,17 @@ int main(int argc, char** argv) {
     hik.clarityThreshold = cfg.clarityThreshold;
 
     EccOffsetEstimator offsetEstimator;
+    ClarityEstimator   clarityEstimator;    // 清晰度: 真机设备侧没有, 按 Python get_img_clarity 补算
+    ReportImageEncoder imageEncoder;        // 报告配图: 整帧标注图 -> JPEG q85 -> base64
+    orch.setImageEncoder(&imageEncoder);
     std::vector<std::unique_ptr<YyCaptureUnit>> caps;
     std::vector<YyCaptureUnit*> capPtrs;
     for (int ch = 1; ch <= maxLocal; ++ch) {
         auto c = std::make_unique<YyCaptureUnit>();
         c->configure(ps.stream);
         c->init(rt);
-        c->attach(&devices, &control, dc.id, &cam->pool(), hik, &orch, &offsetEstimator);
+        c->attach(&devices, &control, dc.id, &cam->pool(), hik, &orch,
+                  &offsetEstimator, &clarityEstimator);
         capPtrs.push_back(c.get());
         caps.push_back(std::move(c));
     }
