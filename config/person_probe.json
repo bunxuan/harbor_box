@@ -1,0 +1,29 @@
+{
+  "capture_width": 960,
+  "capture_height": 540,
+  "image_dir": "/home/ztl/person_test/images/head_helmet",
+  "image_ext": ".png",
+  "dump_dir": "/home/ztl/person_test/out",
+  "dump_images": true,
+  "models": [
+    {
+      "name": "head_helmet",
+      "path": "/home/ztl/person_test/models/head_helmet_v1_3588.rknn",
+      "input": 1280,
+      "obj_threshold": 0.6,
+      "nms_threshold": 0.45,
+      "score_threshold": 0.75,
+      "labels": ["head", "helmet"]
+    },
+    {
+      "name": "fall",
+      "path": "/home/ztl/person_test/models/fall_3588.rknn",
+      "input": 320,
+      "obj_threshold": 0.6,
+      "nms_threshold": 0.45,
+      "score_threshold": 0.0,
+      "keep_classes": [1],
+      "labels": ["un_know", "fall"]
+    }
+  ]
+}

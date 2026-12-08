@@ -72,6 +72,7 @@ if(UNIX AND IOTBOX_WITH_RKNN)
             src/vision/ecc_offset.cpp
             src/vision/ecc_offset_estimator.cpp
             src/vision/frame_image.cpp
+            src/vision/yolo_detect.cpp
         )
         target_include_directories(iotbox_vision PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -104,7 +105,11 @@ if(UNIX AND IOTBOX_WITH_RKNN)
     find_library(RKNN_LIBRARY rknnrt HINTS /usr/lib /usr/local/lib)
 
     if(OPENCV4_FOUND AND RKNN_INCLUDE_DIR AND RKNN_LIBRARY)
-        add_library(iotbox_rknn STATIC src/vision/rknn_inspector.cpp)
+        add_library(iotbox_rknn STATIC
+            src/vision/rknn_inspector.cpp
+            src/vision/rknn_model.cpp
+            src/person/person_inspector.cpp
+        )
         target_include_directories(iotbox_rknn PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${OPENCV4_INCLUDE_DIRS}
@@ -116,6 +121,13 @@ if(UNIX AND IOTBOX_WITH_RKNN)
         target_link_libraries(iotbox_replay PRIVATE iotbox iotbox_rknn)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
             target_link_libraries(iotbox_replay PRIVATE stdc++fs)
+        endif()
+
+        # 人员业务离线探针：按 person.json 加载模型/图片，出检测结果（不连 NVR、不上报）
+        add_executable(iotbox_person_probe src/apps/person_probe.cpp)
+        target_link_libraries(iotbox_person_probe PRIVATE iotbox iotbox_rknn)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
+            target_link_libraries(iotbox_person_probe PRIVATE stdc++fs)
         endif()
 
         # 生产巡检入口：统一读 config.json，真实 NVR + RKNN + HTTP 上报
