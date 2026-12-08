@@ -77,6 +77,7 @@ public:
 
     void attachEgress(PresentationLayer* layer) { egress_ = layer; }   // 首选出口
     void attachHttp(IHttpClient* http) { http_ = http; }               // 没挂 layer 时兜底直连
+    void setDumpDir(const std::string& d) { dumpDir_ = d; }            // 非空则每轮把带框帧落盘(联调)
     void requestStop() { stopReq_.store(true); }                       // 让在跑的 cycle 尽快退
 
     void runOnce();                        // 调试 / --once：同步跑一轮，不经过队列
@@ -94,6 +95,7 @@ private:
 
     PresentationLayer* egress_ = nullptr;
     IHttpClient*       http_   = nullptr;
+    std::string        dumpDir_;             // 空 = 不落图(联调时把每轮带框帧存成 jpg)
 
     std::atomic<bool> stopReq_{false};
     std::atomic<unsigned long> cycles_{0}, captures_{0}, captureFail_{0},

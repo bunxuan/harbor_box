@@ -1,9 +1,8 @@
-// business.h — L2 业务层。上层=编排者(只发号施令); 下层=三大能力服务(流媒体/AI检测/设备控制)。
+// business.h — L2 业务层。上层=编排者(只发号施令); 下层=设备控制服务; 巡检各单元见 inspection/。
 //
-// 每个服务封成一个 IWorkerUnit：线程数在装配期由画像定死;
-//   唯有 DetectUnit(AI 目标检测)天生多线程(多 NPU 核/多模型), 但用同一 IWorkerUnit 抽象。
+// 各服务封成 IWorkerUnit：线程数在装配期由画像定死。
 // 策略与机制分离：InspectionOrchestrator 只决定"做什么"(走到哪、看哪、何时判定),
-//   StreamService/DetectUnit/DeviceControlService 与各 IDevice 只负责"怎么做"。
+//   DeviceControlService 与各 IDevice 只负责"怎么做"。
 //
 // 帧的跨单元流转：Task(Message) 里只带 8 字节 FrameHandle；帧本体始终在 L3 帧池。
 //   引用纪律(demo 采用): 生产者 grab(refs=1) -> retain 后入队再 release 本地句柄
@@ -28,10 +27,6 @@
 #include "iotbox/business/inspection_judge.h"   // 巡检判定/推理接口(仅依赖 driver/json)
 
 namespace iotbox {
-
-// 前向声明: 三大能力服务互相引用，类体定义在其后，故在此先声明名字。
-class StreamService;
-class DetectUnit;
 
 // ————————————————————————————————————————————————
 //  帧句柄 / 检测结果 在 Message 里的打包(仅 8 字节句柄或几个字段, 不搬大帧)
@@ -278,97 +273,6 @@ private:
     FrameBlockPool*        pool_      = nullptr;        // 帧池(用完 release 归零)
     IInspector*            inspector_ = nullptr;        // 推理实现(仿真 Mock/真机 RKNN)
     InspectionOrchestrator* orch_     = nullptr;        // 事件回流目标
-};
-
-// ————————————————————————————————————————————————
-//  下层 · 帧预处理 / 后处理(在 StreamService 线程内, 经 HAL 调用 RGA)
-// ————————————————————————————————————————————————
-class FramePreprocessor final {
-public:
-    // RGA: 缩放/裁剪/NV12->RGB。成功产出 out(新槽), 失败返回 false。
-    bool run(const FrameHandle& in, FrameHandle& out, IPlatformHal* hal, FrameBlockPool& pool);
-};
-class FramePostprocessor final {
-public:
-    void annotate(const FrameHandle& frame, const Detection& det);   // 画框/文字(仿真: 标记)
-    void slice(const FrameHandle& roi, ByteBuffer& out);             // ROI 切片 -> 字节
-};
-
-class IStreamService {
-public:
-    virtual ~IStreamService() = default;
-    virtual bool requestCapture(DeviceId, int frames) = 0;   // 请某设备取 N 帧送检
-};
-class StreamService final : public WorkerUnitBase, public IStreamService {
-public:
-    UnitId id() const override { return id_; }
-    void   init(RuntimeManager&) override;
-    bool   requestCapture(DeviceId, int frames) override;    // 投递一个 capture 任务到自身队列
-    void   handleNow(Task&) override;                        // 直通/队列共用: 取帧->预处理->送检
-    void   attach(IFrameSource* src, FrameBlockPool* pool, IPlatformHal* hal,
-                  DetectUnit* detect);                       // 注入帧源/帧池/HAL/下游检测
-
-    std::size_t framesPumped() const { return pumped_; }
-private:
-    UnitId         id_ = 0;
-    IFrameSource*  src_ = nullptr;      // 取帧入口(即相机/NVR 虚拟设备)
-    FrameBlockPool* pool_ = nullptr;    // 帧池(引用计数/回收在此)
-    IPlatformHal*  hal_ = nullptr;      // RGA/MPP 加速
-    DetectUnit*    detect_ = nullptr;   // 下游: 检测单元
-    FramePreprocessor pre_;
-    FramePostprocessor post_;
-    DeviceId       device_ = 0;         // 当前服务的设备(单路演示)
-    std::size_t    pumped_ = 0;         // 累计泵出的帧数
-};
-
-// ————————————————————————————————————————————————
-//  下层 · AI 目标检测(唯一多线程单元; 同 IWorkerUnit 抽象, initThreads=N)
-// ————————————————————————————————————————————————
-class RknnInferenceEngine final {         // 一个 RKNN 上下文(绑定某个 NPU 核)
-public:
-    bool load(const std::string& modelPath, int coreId);   // rknn_init, 绑 NPU 核
-    bool infer(IPlatformHal* hal, const FrameHandle& in, std::vector<Detection>& out, FrameBlockPool& pool);
-    int  core() const { return coreId_; }
-private:
-    std::string model_;                    // 模型路径(演示仅记录)
-    int modelId_ = -1;                     // 句柄化模型 id(仿真)
-    int coreId_  = 0;                      // 绑定的 NPU 核号
-};
-
-class IObjectDetector {
-public:
-    virtual ~IObjectDetector() = default;
-    virtual void detect(const FrameHandle&, std::vector<Detection>& out) = 0;
-};
-class DetectUnit final : public WorkerUnitBase, public IObjectDetector {
-public:
-    UnitId id() const override { return id_; }
-    void   init(RuntimeManager&) override;              // 探测 NPU 核数; 引擎改按需创建
-    int    start() override;                            // 起 profile.thread.initThreads 条常驻线程
-    void   detect(const FrameHandle&, std::vector<Detection>&) override;  // 同步单次检测(旁路, 加锁串行)
-    void   handleNow(Task&) override;                   // 每线程 lazily 绑一个专属 RKNN 上下文并行消费一帧
-
-    // 注入依赖, 并接线背压丢帧钩子(S-2): 检测输入队列满而静默丢弃某帧时, 自动归还其帧槽,
-    //   否则被丢任务持有的引用会永久漏出帧池(池耗尽)。
-    void   attach(FrameBlockPool* pool, IPlatformHal* hal, InspectionOrchestrator* orch, DeviceId dev);
-    std::size_t detections() const { return detections_.load(); }
-private:
-    // ★ S-3(RK3588 适配): RKNN context 非线程安全, 多线程共用同一 context 会在 NPU 上串扰/崩溃。
-    //   旧实现用固定 engines_ 数组 + nextEngine_%size(), 一旦真实工作线程数 > 数组长度,
-    //   就有两个线程摸到同一个 context。改为用户线程首次进 handleNow 时 lazily new 一个专属
-    //   engine(thread_local), 引擎数天然 == 活跃线程数, 永不共享; 核号用原子游标对 coreCount_ 取模
-    //   轮询分配(线程数可多于核数, 多余线程时分复用同一核, 但仍各持独立 context)。
-    UnitId         id_ = 0;
-    FrameBlockPool* pool_ = nullptr;
-    IPlatformHal*   hal_  = nullptr;
-    InspectionOrchestrator* orch_ = nullptr;   // 结果回流目标(向编排者投递)
-    DeviceId        device_ = 0;                // 结果归属设备
-    std::string     modelPath_ = "models/yolo.rknn";   // 模型路径(演示; 每个 lazily 引擎都 load 它)
-    int             coreCount_ = 1;             // SoC NPU 核数(RK3588=3/RK3568=1), init 时向 HAL 探测
-    std::atomic<std::size_t> coreCursor_{0};    // 线程首绑 engine 时的核号轮询游标
-    std::mutex               bypassMtx_;        // 串行化 detect() 旁路同步检测(非流水线)
-    std::unique_ptr<RknnInferenceEngine> bypass_;   // 仅供 detect() 用的独立上下文
-    std::atomic<std::size_t> detections_{0};    // 累计检测数
 };
 
 // ————————————————————————————————————————————————

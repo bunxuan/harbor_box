@@ -14,8 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <string>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 namespace iotbox {
 
@@ -34,17 +37,33 @@ std::string nowString() {
     return buf;
 }
 
-// 一个告警的配图：整帧 + 指定框(绿色 2px，与 Python draw_utility 同款) -> JPEG q85 -> base64
-std::string encodeFrame(const cv::Mat& bgr, const std::vector<PersonDetection>& boxes) {
+// 把框画到整帧上(绿色 2px，与 Python draw_utility 同款)；不修改入参
+cv::Mat drawBoxes(const cv::Mat& bgr, const std::vector<PersonDetection>& boxes) {
     cv::Mat out = bgr.clone();
     for (const PersonDetection& d : boxes) {
         cv::rectangle(out, cv::Point(static_cast<int>(d.x1), static_cast<int>(d.y1)),
                       cv::Point(static_cast<int>(d.x2), static_cast<int>(d.y2)),
                       cv::Scalar(0, 255, 0), 2);
     }
+    return out;
+}
+
+// 一个告警的配图：整帧 + 指定框 -> JPEG q85 -> base64
+std::string encodeFrame(const cv::Mat& bgr, const std::vector<PersonDetection>& boxes) {
     std::string b64;
-    if (!jpegBase64(out, 85, b64)) return std::string();
+    if (!jpegBase64(drawBoxes(bgr, boxes), 85, b64)) return std::string();
     return b64;
+}
+
+// 联调落图：每轮把带框整帧存成 jpg（原 person_lab 的 dump_dir 能力，并入本类）
+bool dumpFrame(const std::string& dir, int channel, unsigned long seq,
+               const cv::Mat& bgr, const std::vector<PersonDetection>& dets) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);                 // 已存在/创建失败都不影响 imwrite 的返回值
+    char name[96];
+    std::snprintf(name, sizeof(name), "person_ch%d_%03lu.jpg", channel, seq);
+    const std::string dst = (fs::path(dir) / name).string();
+    return cv::imwrite(dst, drawBoxes(bgr, dets));
 }
 
 } // namespace
@@ -218,6 +237,14 @@ void PersonOrchestrator::cycle() {
             req["time"]           = Json(nowString());
             report(req, a.msg, ch.channel);
             ++alarms_;
+        }
+
+        if (!dumpDir_.empty()) {
+            const unsigned long seq = cycles_.load();
+            if (dumpFrame(dumpDir_, ch.channel, seq, bgr, dets))
+                logx::info("person", "ch=%d dump person_ch%d_%03lu.jpg", ch.channel, ch.channel, seq);
+            else
+                logx::warn("person", "ch=%d dump failed: %s", ch.channel, dumpDir_.c_str());
         }
 
         logx::info("person", "ch=%d dets=%zu head=%zu fall=%zu alarms=%zu (%lldms)",

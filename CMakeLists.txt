@@ -144,13 +144,6 @@ if(UNIX AND IOTBOX_WITH_RKNN)
             target_link_libraries(iotbox_person_main PRIVATE stdc++fs)
         endif()
 
-        # 人员业务真机探针：NVR 抓一帧 -> 双模型 -> 打印/落图（不上报、不常驻）
-        add_executable(iotbox_person_lab src/apps/person_lab.cpp)
-        target_link_libraries(iotbox_person_lab PRIVATE iotbox iotbox_rknn)
-        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
-            target_link_libraries(iotbox_person_lab PRIVATE stdc++fs)
-        endif()
-
         # 人员业务离线探针：按 person.json 加载模型/图片，出检测结果（不连 NVR、不上报）
         add_executable(iotbox_person_probe src/apps/person_probe.cpp)
         target_link_libraries(iotbox_person_probe PRIVATE iotbox iotbox_rknn)

@@ -28,7 +28,7 @@ src/              —— 各层 .cpp 实现（与 include 同构，apps 放可�
   vision/         image_codec.cpp clarity.cpp report_image.cpp ecc_offset.cpp yolo_detect.cpp rknn_model.cpp
   apps/           inspect_main.cpp replay_main.cpp lab_main.cpp config_dump.cpp offset_probe.cpp
                   inspection_assembly.{h,cpp}（inspect/lab 共用装配）
-                  person_main.cpp person_lab.cpp person_probe.cpp
+                  person_main.cpp person_probe.cpp
 
 CMakeLists.txt    —— 静态库 iotbox / iotbox_vision / iotbox_rknn；入口 iotbox_inspect / iotbox_replay /
                     iotbox_lab / iotbox_config_dump / iotbox_offset_probe / iotbox_person_{main,lab,probe} / yongyao_test
@@ -70,7 +70,7 @@ cmake --build build-arm -j
 
 组件级断言测试：`yongyao_test`（协议/判定/采图/执行单元全链路，50 项，退出码即结果）。
 
-**日志落盘（可选）**：`config.json` 写 `log_file`（相对 config 目录，如 `"logs/inspect.log"`），`log_max_mb`（默认 10）、`log_backups`（默认 3）。控制台输出不变，同一行再追加到文件；文件行总带 `YYYY-MM-DD HH:MM:SS.mmm` 时间戳，超过上限自动滚动成 `.1/.2/.3`，父目录自动创建。不配则只输出控制台。落盘由 `logx::setFile()` 统一接管：`iotbox_inspect` 与核心运行时（business/presentation/driver/vision/person_inspector）的日志都走 `logx`，不再散落 `printf`；`iotbox_lab/person_lab/probe` 这类实验入口仍直接打印。
+**日志落盘（可选）**：`config.json` 写 `log_file`（相对 config 目录，如 `"logs/inspect.log"`），`log_max_mb`（默认 10）、`log_backups`（默认 3）。控制台输出不变，同一行再追加到文件；文件行总带 `YYYY-MM-DD HH:MM:SS.mmm` 时间戳，超过上限自动滚动成 `.1/.2/.3`，父目录自动创建。不配则只输出控制台。落盘由 `logx::setFile()` 统一接管：`iotbox_inspect` 与核心运行时（business/presentation/driver/vision/person_inspector）的日志都走 `logx`，不再散落 `printf`；`iotbox_lab/person_probe` 这类实验入口仍直接打印。
 
 **MQTT 下行（永耀平台 → 盒子）**：只有一种消息——整包巡检任务（`task_config[]`，每通道 `preset_algo[]` 只带 `preset_name/preset_id/preset_bus_id`），主题 `/mengbian/intelligent/<sip>`（`mqtt_topic` 可覆盖）。行为与 Python 版对齐：
 

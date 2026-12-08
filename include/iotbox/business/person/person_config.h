@@ -1,4 +1,4 @@
-// person_config.h — 人员业务的 JSON 配置装载（probe / person_lab / 以后的服务共用）
+// person_config.h — 人员业务的 JSON 配置装载（probe / person_main 共用）
 //
 // 只认一个形状：capture_width/capture_height + models[]，模型字段见 PersonModelSpec。
 // 各入口再各自读自己的附加字段（图片目录、NVR、上报地址），互不耦合。

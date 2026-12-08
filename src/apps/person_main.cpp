@@ -2,9 +2,12 @@
 //
 // 一条链路：每 interval 投一拍 tick -> PersonOrchestrator 抓一轮 -> 双模型 -> 三类告警
 //           -> 组 cameraAlarm JSON -> L1 egress 线程 POST。
-// 用法: iotbox_person_main <person.json> [--once] [--interval MS] [--dry-run]
-//   --once        只跑一轮（联调用，不常驻）
+// 用法: iotbox_person_main <person.json> [--once] [--frames N] [--interval MS]
+//                          [--dump-dir DIR] [--dry-run]
+//   --once        只跑一轮（联调用，不常驻），等价 --frames 1
+//   --frames N    跑 N 轮后退出（每轮之间等 interval）
 //   --interval MS 临时覆盖配置里的 interval_ms
+//   --dump-dir    每轮把带框帧落成 jpg（联调用，生产不传）
 //   --dry-run     上报用 RecordingHttpClient，不真 POST
 #include "iotbox/core/json.h"
 #include "iotbox/core/runtime.h"
@@ -45,20 +48,26 @@ ResourceProfileSet personProfile() {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <person.json> [--once] [--interval MS] [--dry-run]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <person.json> [--once] [--frames N] [--interval MS] "
+                             "[--dump-dir DIR] [--dry-run]\n", argv[0]);
         return 2;
     }
     const std::string cfgPath = argv[1];
     bool once = false;
     bool dryRun = false;
+    int frames = 0;
+    std::string dumpDir;
     int intervalOverride = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--once") once = true;
         else if (a == "--dry-run") dryRun = true;
+        else if (a == "--frames" && i + 1 < argc) frames = std::atoi(argv[++i]);
+        else if (a == "--dump-dir" && i + 1 < argc) dumpDir = argv[++i];
         else if (a == "--interval" && i + 1 < argc) intervalOverride = std::atoi(argv[++i]);
         else { std::fprintf(stderr, "[person] unknown arg: %s\n", a.c_str()); return 2; }
     }
+    if (frames <= 0 && once) frames = 1;
 
     JsonPtr root;
     std::string err;
@@ -132,6 +141,7 @@ int main(int argc, char** argv) {
         return 4;
     }
     orch.attachEgress(&layer);
+    if (!dumpDir.empty()) orch.setDumpDir(dumpDir);
 
     layer.start();
     orch.start();
@@ -141,12 +151,19 @@ int main(int argc, char** argv) {
                 opt.reportUrl.empty() ? "(none)" : opt.reportUrl.c_str(),
                 dryRun ? " (dry-run)" : "");
 
-    if (once) {
-        orch.runOnce();
+    if (frames > 0) {
+        // 联调路径：同步跑 N 轮（不经过队列，也不等周期），跑完把 egress 排干再退
+        for (int i = 0; i < frames; ++i) {
+            orch.runOnce();
+            if (i + 1 < frames && intervalMs > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs));
+        }
         layer.stop();                       // egress 线程退出前会把邮箱排干，确保这一轮真的发出去
         const auto s = orch.stats();
-        std::printf("[person] once: cycles=%lu captures=%lu alarms=%lu sent=%lu drop=%lu egressDropped=%zu\n",
-                    s.cycles, s.captures, s.alarms, s.sent, s.drop, layer.egressDropped());
+        std::printf("[person] frames=%d: cycles=%lu captures=%lu captureFail=%lu "
+                    "alarms=%lu sent=%lu drop=%lu egressDropped=%zu\n",
+                    frames, s.cycles, s.captures, s.captureFail,
+                    s.alarms, s.sent, s.drop, layer.egressDropped());
         orch.stop();
         return 0;
     }
