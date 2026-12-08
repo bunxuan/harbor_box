@@ -33,7 +33,7 @@ add_library(iotbox STATIC
     src/driver/driver.cpp
     src/presentation/presentation.cpp
     src/presentation/curl_cli_http.cpp
-    src/business/yongyao_codec.cpp
+    src/presentation/yongyao_codec.cpp
     src/business/inspection_judge.cpp
     src/business/business.cpp
 )

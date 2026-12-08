@@ -10,8 +10,8 @@
 include/iotbox/          —— 各层接口 + 内联实现（按层分目录）
   core/           json.h 极简 JSON；common.h 统一类型；queues.h 队列；runtime.h Actor/运行时
   driver/         driver.h：IDevice / IFrameSource / FrameBlockPool / 设备与 HAL
-  presentation/   presentation.h：L1 编解码、端点、Session、Auth、MessageBus、门面
-  business/       business.h：L2 巡检编排/采集/推理/判定；yongyao_codec.h；inspection_judge.h
+  presentation/   presentation.h：L1 编解码、端点、Session、Auth、MessageBus、门面；yongyao_codec.h
+  business/       business.h：L2 巡检编排/采集/推理/判定；inspection_judge.h
   person/         person_inspector.h（双模型人员检测）；person_worker.h（常驻服务）
   config/         app_config.h：统一 config.json 装载
   vision/         frame_image.h / ecc_offset.h / ecc_offset_estimator.h / rknn_inspector.h / yolo_detect.h / rknn_model.h
@@ -19,8 +19,8 @@ include/iotbox/          —— 各层接口 + 内联实现（按层分目录）
 src/              —— 各层 .cpp 实现（与 include 同构，apps 放可执行入口）
   core/           json.cpp logx.cpp runtime.cpp
   driver/         driver.cpp
-  presentation/   presentation.cpp curl_cli_http.cpp
-  business/       business.cpp yongyao_codec.cpp inspection_judge.cpp
+  presentation/   presentation.cpp curl_cli_http.cpp yongyao_codec.cpp
+  business/       business.cpp inspection_judge.cpp
   person/         person_config.cpp person_inspector.cpp person_worker.cpp
   config/         app_config.cpp
   vision/         frame_image.cpp ecc_offset.cpp ecc_offset_estimator.cpp rknn_inspector.cpp yolo_detect.cpp rknn_model.cpp

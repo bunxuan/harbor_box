@@ -1,5 +1,5 @@
 // yongyao_codec.cpp — 永耀协议编解码实现：下行命令归一 / 上行报告编码
-#include "iotbox/business/yongyao_codec.h"
+#include "iotbox/presentation/yongyao_codec.h"
 
 namespace iotbox {
 

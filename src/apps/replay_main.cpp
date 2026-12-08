@@ -17,7 +17,7 @@
 // 后面 YyCaptureUnit -> YyInferUnit -> InspectionJudge 原样复用。
 #include "iotbox/core/json.h"
 #include "iotbox/business/business.h"
-#include "iotbox/business/yongyao_codec.h"
+#include "iotbox/presentation/yongyao_codec.h"
 #include "iotbox/config/app_config.h"
 #include "iotbox/vision/ecc_offset_estimator.h"
 #include "iotbox/vision/frame_image.h"

@@ -10,7 +10,7 @@
 
 #include "iotbox/core/json.h"
 #include "iotbox/business/business.h"
-#include "iotbox/business/yongyao_codec.h"
+#include "iotbox/presentation/yongyao_codec.h"
 
 using namespace iotbox;
 using namespace std::chrono_literals;

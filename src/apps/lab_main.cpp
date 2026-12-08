@@ -16,7 +16,7 @@
 #include "iotbox/config/app_config.h"
 #include "iotbox/core/json.h"
 #include "iotbox/business/business.h"
-#include "iotbox/business/yongyao_codec.h"
+#include "iotbox/presentation/yongyao_codec.h"
 #include "iotbox/vision/ecc_offset_estimator.h"
 #ifdef IOTBOX_LAB_WITH_RKNN
 #include "iotbox/vision/rknn_inspector.h"
