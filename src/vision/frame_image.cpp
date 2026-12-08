@@ -66,6 +66,8 @@ std::string base64(const std::vector<unsigned char>& in) {
 
 } // namespace
 
+std::string base64Encode(const std::vector<unsigned char>& data) { return base64(data); }
+
 // ==================================================================
 //  清晰度：灰度 -> 中心 80% -> Laplacian(CV_64F).var()
 // ==================================================================

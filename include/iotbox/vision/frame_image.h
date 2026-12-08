@@ -10,10 +10,14 @@
 #define IOTBOX_FRAME_IMAGE_H
 
 #include <string>
+#include <vector>
 
 #include "iotbox/business/business.h"
 
 namespace iotbox {
+
+// 通用 base64（报告配图 / 人员告警图共用）
+std::string base64Encode(const std::vector<unsigned char>& data);
 
 // 清晰度估计（Python get_img_clarity 同口径）
 class ClarityEstimator final : public IClarityEstimator {
@@ -22,8 +26,7 @@ public:
 };
 
 // 报告配图编码（Python draw_info + compress_frame 同口径）
-class ReportImageEncoder final : public IReportImageEncoder {
-public:
+class ReportImageEncoder final : public IReportImageEncoder {public:
     // fontPath 为中文 TTF/TTC；空串表示不画文案（只画框）
     explicit ReportImageEncoder(std::string fontPath = "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
                                 int jpegQuality = 85);

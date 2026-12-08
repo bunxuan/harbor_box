@@ -1,0 +1,36 @@
+{
+  "sip": "05741107011115441101",
+  "token": "CHANGE_ME",
+  "nvr_ip": "192.168.31.99",
+  "nvr_username": "admin",
+  "nvr_password": "CHANGE_ME",
+  "capture_width": 960,
+  "capture_height": 540,
+  "interval_ms": 30000,
+  "frame_pool_bytes": 524288,
+  "report_url": "https://10.200.200.72:8403/bgd_interface/dataTrans/cameraAlarm",
+  "channels": [
+    {"channel": 1, "businessChannel": "34020000001320000001"}
+  ],
+  "models": [
+    {
+      "name": "head_helmet",
+      "path": "/home/ztl/person_test/models/head_helmet_v1_3588.rknn",
+      "input": 1280,
+      "obj_threshold": 0.6,
+      "nms_threshold": 0.45,
+      "score_threshold": 0.75,
+      "labels": ["head", "helmet"]
+    },
+    {
+      "name": "fall",
+      "path": "/home/ztl/person_test/models/fall_3588.rknn",
+      "input": 640,
+      "obj_threshold": 0.6,
+      "nms_threshold": 0.45,
+      "score_threshold": 0.0,
+      "keep_classes": [1],
+      "labels": ["un_know", "fall"]
+    }
+  ]
+}

@@ -110,6 +110,7 @@ if(UNIX AND IOTBOX_WITH_RKNN)
             src/vision/rknn_model.cpp
             src/person/person_inspector.cpp
             src/person/person_config.cpp
+            src/person/person_worker.cpp
         )
         target_include_directories(iotbox_rknn PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -122,6 +123,13 @@ if(UNIX AND IOTBOX_WITH_RKNN)
         target_link_libraries(iotbox_replay PRIVATE iotbox iotbox_rknn)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
             target_link_libraries(iotbox_replay PRIVATE stdc++fs)
+        endif()
+
+        # 人员业务常驻入口：每 interval 一轮 -> 三类告警 -> cameraAlarm POST
+        add_executable(iotbox_person_main src/apps/person_main.cpp)
+        target_link_libraries(iotbox_person_main PRIVATE iotbox iotbox_rknn)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
+            target_link_libraries(iotbox_person_main PRIVATE stdc++fs)
         endif()
 
         # 人员业务真机探针：NVR 抓一帧 -> 双模型 -> 打印/落图（不上报、不常驻）
@@ -165,4 +173,5 @@ if(TARGET iotbox_rknn)
         target_link_libraries(iotbox_lab PRIVATE stdc++fs)
     endif()
 endif()
+
 
