@@ -1,4 +1,5 @@
 #include "iotbox/business/inspection/rknn_inspector.h"
+#include "iotbox/core/logx.h"
 
 #include "iotbox/driver/driver.h"
 #include "iotbox/vision/rknn_model.h"
@@ -220,7 +221,7 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
     out.clear();
     cv::Mat bgr;
     if (!decodeFrame(frame, pool, bgr)) {
-        std::fprintf(stderr, "[rknn] decode frame failed\n");
+        logx::warn("", "[rknn] decode frame failed\n");
         return;
     }
 
@@ -232,15 +233,15 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
 
     std::vector<RawOutput> meterOut;
     if (!impl_->meter.run(meterIn, meterOut)) {
-        std::fprintf(stderr, "[rknn] meter inference failed\n");
+        logx::warn("", "[rknn] meter inference failed\n");
         return;
     }
     std::vector<DetBox> dets;
     decodeDetect(meterOut, impl_->cfg.meterInput, impl_->cfg.objThreshold, impl_->cfg.nmsThreshold, dets);
     if (std::getenv("IOTBOX_RKNN_DEBUG")) {
-        std::fprintf(stderr, "[rknn] image=%dx%d meter dets=%zu\n", bgr.cols, bgr.rows, dets.size());
+        logx::warn("", "[rknn] image=%dx%d meter dets=%zu\n", bgr.cols, bgr.rows, dets.size());
         for (const DetBox& d : dets)
-            std::fprintf(stderr, "  %s %.3f [%.0f,%.0f,%.0f,%.0f]\n",
+            logx::warn("", "  %s %.3f [%.0f,%.0f,%.0f,%.0f]\n",
                          d.cls >= 0 && d.cls < static_cast<int>(kMeterLabels.size()) ? kMeterLabels[d.cls].c_str() : "?",
                          d.score, d.x1, d.y1, d.x2, d.y2);
     }

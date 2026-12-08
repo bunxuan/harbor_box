@@ -1,4 +1,5 @@
 #include "iotbox/vision/ecc_offset.h"
+#include "iotbox/core/logx.h"
 
 #include "iotbox/vision/image_codec.h"
 
@@ -143,7 +144,7 @@ bool EccOffsetEstimator::estimate(const FrameHandle& frame, FrameBlockPool& pool
         if (it == impl_->standards.end()) {
             std::vector<unsigned char> bytes;
             if (!readFile(standardImagePath, bytes)) {
-                std::fprintf(stderr, "[offset] standard image not found: %s\n",
+                logx::warn("", "[offset] standard image not found: %s\n",
                              standardImagePath.c_str());
                 return false;
             }
@@ -151,7 +152,7 @@ bool EccOffsetEstimator::estimate(const FrameHandle& frame, FrameBlockPool& pool
                         bytes.data());
             cv::Mat img = cv::imdecode(raw, cv::IMREAD_COLOR);
             if (img.empty()) {
-                std::fprintf(stderr, "[offset] decode standard failed: %s\n",
+                logx::warn("", "[offset] decode standard failed: %s\n",
                              standardImagePath.c_str());
                 return false;
             }
@@ -162,19 +163,19 @@ bool EccOffsetEstimator::estimate(const FrameHandle& frame, FrameBlockPool& pool
 
     cv::Mat capture;
     if (!decodeFrameToBgr(frame, pool, capture)) {
-        std::fprintf(stderr, "[offset] decode capture frame failed\n");
+        logx::warn("", "[offset] decode capture frame failed\n");
         return false;
     }
 
     std::string err;
     double cc = 0.0;
     if (!computeEccOffset(standard, capture, dx, dy, &cc, &err)) {
-        std::fprintf(stderr, "[offset] ECC failed: %s\n", err.c_str());
+        logx::warn("", "[offset] ECC failed: %s\n", err.c_str());
         return false;
     }
 
     if (std::getenv("IOTBOX_OFFSET_DEBUG")) {
-        std::fprintf(stderr, "[offset] %s cc=%.8f dx=%.4f dy=%.4f\n",
+        logx::warn("", "[offset] %s cc=%.8f dx=%.4f dy=%.4f\n",
                      standardImagePath.c_str(), cc,
                      static_cast<double>(dx), static_cast<double>(dy));
     }

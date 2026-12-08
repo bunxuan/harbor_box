@@ -1,4 +1,5 @@
 #include "iotbox/vision/report_image.h"
+#include "iotbox/core/logx.h"
 
 #include <opencv2/imgproc.hpp>
 
@@ -38,7 +39,7 @@ bool ReportImageEncoder::encode(const FrameHandle& frame, FrameBlockPool& pool,
                     ft->loadFontData(fontPath_.c_str(), 0);
                 } catch (const cv::Exception& e) {
                     if (!fontWarned_) {
-                        std::fprintf(stderr, "[image] load font failed: %s (%s), draw box only\n",
+                        logx::warn("", "[image] load font failed: %s (%s), draw box only\n",
                                      fontPath_.c_str(), e.what());
                         fontWarned_ = true;
                     }
@@ -62,7 +63,7 @@ bool ReportImageEncoder::encode(const FrameHandle& frame, FrameBlockPool& pool,
         }
 #else
         if (!text.empty() && !fontWarned_) {
-            std::fprintf(stderr, "[image] built without freetype, report image draws box only\n");
+            logx::warn("", "[image] built without freetype, report image draws box only\n");
             fontWarned_ = true;
         }
 #endif

@@ -1,5 +1,6 @@
 // app_config.cpp — 一个入口装载 config.json + camera.json + model.json + calibration.json
 #include "iotbox/config/app_config.h"
+#include "iotbox/core/logx.h"
 
 #include <algorithm>
 #include <cctype>
@@ -108,6 +109,11 @@ bool loadAppConfig(const std::string& configPath, AppConfig& out, std::string& e
     out.mqttUsername  = jsonString(main, "mqtt_username");
     out.mqttPassword  = jsonString(main, "mqtt_password");
     out.mqttPort      = jsonInt(main, "mqtt_port", 1883);
+    out.logFile       = jsonString(main, "log_file");
+    if (!out.logFile.empty()) out.logFile = joinPath(out.baseDir, out.logFile);
+    out.logMaxBytes   = static_cast<std::size_t>(std::max(1, jsonInt(main, "log_max_mb", 10))
+                                                 * 1024 * 1024);
+    out.logBackups    = std::max(0, jsonInt(main, "log_backups", 3));
     out.nvrIp         = jsonString(main, "nvr_ip");
     out.nvrUsername   = jsonString(main, "nvr_username");
     out.nvrPassword   = jsonString(main, "nvr_password");
@@ -137,7 +143,7 @@ bool loadAppConfig(const std::string& configPath, AppConfig& out, std::string& e
     if (!std::filesystem::exists(out.standardRoot, ec)) {
         const std::string parentStandard = joinPath(dirOf(out.baseDir), stdRel);
         if (std::filesystem::exists(parentStandard, ec)) {
-            std::fprintf(stderr, "[config] standard fallback: %s -> %s\n",
+            logx::warn("", "[config] standard fallback: %s -> %s\n",
                          out.standardRoot.c_str(), parentStandard.c_str());
             out.standardRoot = parentStandard;
         }
@@ -231,7 +237,7 @@ bool loadAppConfig(const std::string& configPath, AppConfig& out, std::string& e
         return false;
     }
     if (skipped > 0) {
-        std::fprintf(stderr,
+        logx::warn("",
                      "[config] calibration skipped %zu record(s) with unknown channel/preset\n",
                      skipped);
     }

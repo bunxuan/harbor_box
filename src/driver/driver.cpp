@@ -1,5 +1,6 @@
 // driver.cpp — L3 设备实现：媒体设备合成帧、现场设备、驱动工厂、注册表(含心跳线程)、HAL 仿真后端
 #include "iotbox/driver/driver.h"
+#include "iotbox/core/logx.h"
 
 #include <chrono>
 #include <cstring>
@@ -261,7 +262,7 @@ bool NvrDevice::snapshot(int channel, int w, int h, YyCaptureMeta& meta, FrameHa
         std::vector<std::uint8_t> jpeg;
         if (!http_->get(pictureUrl(channel, w, h), jpeg)) return false;
         if (jpeg.size() > pool_.frameBytes()) {
-            std::fprintf(stderr, "[nvr] JPEG %zu > pool frameBytes %zu, enlarge NvrDevice pool\n",
+            logx::warn("", "[nvr] JPEG %zu > pool frameBytes %zu, enlarge NvrDevice pool\n",
                          jpeg.size(), pool_.frameBytes());
             return false;
         }
@@ -395,17 +396,17 @@ bool ReplayNvrDevice::snapshot(int channel, int w, int h, YyCaptureMeta& meta, F
     const int sn = currentPreset(channel);
     const std::string path = imagePath(channel, sn);
     if (path.empty()) {
-        std::printf("[replay] no image for channel=%d preset=%d\n", channel, sn);
+        logx::info("", "[replay] no image for channel=%d preset=%d\n", channel, sn);
         return false;
     }
 
     std::vector<std::uint8_t> jpeg;
     if (!readBinaryFile(path, jpeg)) {
-        std::printf("[replay] read failed: %s\n", path.c_str());
+        logx::info("", "[replay] read failed: %s\n", path.c_str());
         return false;
     }
     if (jpeg.size() > pool_.frameBytes()) {
-        std::printf("[replay] JPEG %zu > pool frameBytes %zu\n", jpeg.size(), pool_.frameBytes());
+        logx::info("", "[replay] JPEG %zu > pool frameBytes %zu\n", jpeg.size(), pool_.frameBytes());
         return false;
     }
     // 回放没有真实云台 dwell 节流，采图会跑在推理前面；池满时在这里等，
@@ -416,7 +417,7 @@ bool ReplayNvrDevice::snapshot(int channel, int w, int h, YyCaptureMeta& meta, F
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     if (!acquired) {
-        std::printf("[replay] frame pool full for channel=%d preset=%d\n", channel, sn);
+        logx::info("", "[replay] frame pool full for channel=%d preset=%d\n", channel, sn);
         return false;
     }
     void* p = pool_.map(out);

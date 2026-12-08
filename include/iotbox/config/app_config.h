@@ -61,6 +61,10 @@ struct AppConfig {
     std::string nvrPassword;
     std::string notifyUrl;
     std::string mqttTopic;          // /mengbian/intelligent/<sip>
+    // 日志落盘(可选): 空 = 只控制台; 相对路径按 config 目录解析
+    std::string logFile;
+    std::size_t logMaxBytes = 10u * 1024 * 1024;
+    int         logBackups = 3;
     int         captureWidth = 960;
     int         captureHeight = 540;
     int         dwellMs = 10000;

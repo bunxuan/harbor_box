@@ -450,7 +450,7 @@ int PresentationLayer::report(const Message& m) {
     // 任务级上报目标优先: 永耀报告必须 POST 到命令里的 alarm_upload, 不能当 MQTT 消息发出去。
     if (!m.egressUrl.empty()) {
         if (!http_) {
-            std::fprintf(stderr, "[egress] POST %s skipped: no http client configured\n",
+            logx::warn("", "[egress] POST %s skipped: no http client configured\n",
                          m.egressUrl.c_str());
             return -3;                                  // 未配 HTTP 出站 -> 明确失败, 不静默
         }
@@ -467,10 +467,10 @@ int PresentationLayer::report(const Message& m) {
             : std::to_string(body.size()) + "B";
         // 每条上报一行结果: 报告数只代表"发出次数", 这一行才代表平台是否收下
         if (code >= 200 && code < 300) {
-            std::printf("[egress] POST %s -> %d (%s, %lldms)\n",
+            logx::info("", "[egress] POST %s -> %d (%s, %lldms)\n",
                         m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
         } else {
-            std::printf("[egress] POST %s FAILED code=%d (%s, %lldms)\n",
+            logx::info("", "[egress] POST %s FAILED code=%d (%s, %lldms)\n",
                         m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
         }
         return code;
@@ -520,7 +520,7 @@ void PresentationLayer::enqueueEgress(const Message& m) {
         if (egressQ_.size() >= EGRESS_CAP) {
             egressQ_.pop_front();                                  // 满则丢最旧(有界, 防失控增长)
             const std::size_t dropped = ++egressDropped_;
-            std::printf("[egress] mailbox full (%zu), dropping oldest report (total dropped %zu)\n",
+            logx::info("", "[egress] mailbox full (%zu), dropping oldest report (total dropped %zu)\n",
                         EGRESS_CAP, dropped);
         }
         egressQ_.push_back(m);                                      // 拷一份入队, 所有权交给消费者

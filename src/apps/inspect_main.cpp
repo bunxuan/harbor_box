@@ -10,6 +10,7 @@
 // --dry-run   报告用 RecordingHttpClient，不真的 POST（本地验证用）。
 // 生产推理走真实 NVR 抓图；NvrDevice 的合成帧不是 JPEG/BGR，不能喂 RKNN。
 #include "iotbox/config/app_config.h"
+#include "iotbox/core/logx.h"
 #include "iotbox/vision/ecc_offset.h"
 #include "iotbox/vision/clarity.h"
 #include "iotbox/vision/report_image.h"
@@ -59,7 +60,7 @@ PlatformId parsePlatform(const std::string& p) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr,
+        logx::warn("",
                      "usage: %s <config.json> [<task.json>] [--mqtt] [--dry-run]\n"
                      "  <task.json>  先跑一单(永耀原始 payload)\n"
                      "  --mqtt       常驻: 连 config 里的 mqtt_ip, 订阅 mqtt_topic, 等平台下发\n"
@@ -77,12 +78,12 @@ int main(int argc, char** argv) {
         else if (a == "--mqtt") mqttMode = true;
         else if (!a.empty() && a[0] != '-') taskPath = a;
         else {
-            std::fprintf(stderr, "[inspect] unknown arg: %s\n", a.c_str());
+            logx::warn("", "[inspect] unknown arg: %s\n", a.c_str());
             return 2;
         }
     }
     if (taskPath.empty() && !mqttMode) {
-        std::fprintf(stderr, "[inspect] need <task.json> or --mqtt\n");
+        logx::warn("", "[inspect] need <task.json> or --mqtt\n");
         return 2;
     }
     std::signal(SIGINT, iotboxInspectSignal);
@@ -92,27 +93,33 @@ int main(int argc, char** argv) {
     AppConfig cfg;
     std::string err;
     if (!loadAppConfig(configPath, cfg, err)) {
-        std::fprintf(stderr, "[inspect] config load failed: %s\n", err.c_str());
+        logx::warn("", "[inspect] config load failed: %s\n", err.c_str());
         return 1;
     }
     if (cfg.synthetic) {
-        std::fprintf(stderr,
+        logx::warn("",
                      "[inspect] nvr_synthetic=true 是旧合成链路，不能喂 RKNN；"
                      "请用真实 NVR 或 iotbox_replay\n");
         return 3;
     }
 
-    std::printf("[inspect] config=%s platform=%s\n", cfg.configPath.c_str(), cfg.platform.c_str());
-    std::printf("[inspect] nvr=%s capture=%dx%d dwell=%dms retries=%d clarity=%.1f\n",
+    // 日志落盘: 控制台照旧, 同时追加到文件(自动滚动); 失败不致命, 只提示一句
+    if (!cfg.logFile.empty()) {
+        if (!logx::setFile(cfg.logFile.c_str(), cfg.logMaxBytes, cfg.logBackups))
+            logx::warn("", "[inspect] log file open failed: %s\n", cfg.logFile.c_str());
+    }
+
+    logx::info("", "[inspect] config=%s platform=%s\n", cfg.configPath.c_str(), cfg.platform.c_str());
+    logx::info("", "[inspect] nvr=%s capture=%dx%d dwell=%dms retries=%d clarity=%.1f\n",
                 cfg.nvrIp.c_str(), cfg.captureWidth, cfg.captureHeight,
                 cfg.dwellMs, cfg.maxRetries, static_cast<double>(cfg.clarityThreshold));
-    std::printf("[inspect] calibration=%zu points, camera map=%zu, standard=%s\n",
+    logx::info("", "[inspect] calibration=%zu points, camera map=%zu, standard=%s\n",
                 cfg.calibrations.size(), cfg.cameraChannels.size(), cfg.standardRoot.c_str());
-    std::printf("[inspect] mqtt topic=%s, model platform=%s\n",
+    logx::info("", "[inspect] mqtt topic=%s, model platform=%s\n",
                 cfg.mqttTopic.c_str(), cfg.platform.c_str());
 
     if (cfg.nvrIp.empty()) {
-        std::fprintf(stderr, "[inspect] nvr_ip empty; set it in config.json\n");
+        logx::warn("", "[inspect] nvr_ip empty; set it in config.json\n");
         return 3;
     }
 
@@ -166,7 +173,7 @@ int main(int argc, char** argv) {
     ic.objThreshold     = cfg.objThreshold;
     ic.nmsThreshold     = cfg.nmsThreshold;
     if (!inspector.load(ic, err)) {
-        std::fprintf(stderr, "[inspect] RKNN load failed: %s\n", err.c_str());
+        logx::warn("", "[inspect] RKNN load failed: %s\n", err.c_str());
         return 4;
     }
 
@@ -237,7 +244,7 @@ int main(int argc, char** argv) {
     if (!taskPath.empty()) {
         const std::string taskText = readText(taskPath, err);
         if (taskText.empty()) {
-            std::fprintf(stderr, "[inspect] task load failed: %s\n", err.c_str());
+            logx::warn("", "[inspect] task load failed: %s\n", err.c_str());
             return 5;
         }
         ByteBuffer raw;
@@ -252,7 +259,7 @@ int main(int argc, char** argv) {
             YongYaoCodec codec;
             codec.feed(raw);
             if (!codec.decode(cmd)) {
-                std::fprintf(stderr, "[inspect] task decode failed: %s\n", taskPath.c_str());
+                logx::warn("", "[inspect] task decode failed: %s\n", taskPath.c_str());
                 return 5;
             }
         }
@@ -267,7 +274,7 @@ int main(int argc, char** argv) {
             expected += static_cast<int>(tasks[i]["presets"].size());
         }
         if (expected <= 0) {
-            std::fprintf(stderr, "[inspect] task has no presets\n");
+            logx::warn("", "[inspect] task has no presets\n");
             return 5;
         }
     }
@@ -280,28 +287,28 @@ int main(int argc, char** argv) {
 
     if (mqttMode) {
         // 常驻: MQTT 收包 -> L1 解码 -> bus -> Orchestrator, 每次任务异步跑, 不占网络线程。
-        std::printf("[inspect] mqtt mode: topic=%s, waiting for task (Ctrl-C to quit)\n",
+        logx::info("", "[inspect] mqtt mode: topic=%s, waiting for task (Ctrl-C to quit)\n",
                     cfg.mqttTopic.c_str());
-        if (cmd.payload.json) std::printf("[inspect] preloaded task=%s published\n", taskPath.c_str());
+        if (cmd.payload.json) logx::info("", "[inspect] preloaded task=%s published\n", taskPath.c_str());
         while (!gStop.load()) std::this_thread::sleep_for(200ms);
     } else {
         const int waitMs = std::min(290000, expected * (hik.dwellMs + 5000) + 10000);
-        std::printf("[inspect] task=%s presets=%d wait<=%dms...\n",
+        logx::info("", "[inspect] task=%s presets=%d wait<=%dms...\n",
                     taskPath.c_str(), expected, waitMs);
         for (int i = 0; i < waitMs / 100; ++i) {
             if (orch.phase() == InspPhase::DONE) break;
             std::this_thread::sleep_for(100ms);
         }
         if (orch.phase() != InspPhase::DONE) {
-            std::printf("[inspect] wait timeout, phase=%d\n", static_cast<int>(orch.phase()));
+            logx::info("", "[inspect] wait timeout, phase=%d\n", static_cast<int>(orch.phase()));
         }
     }
 
-    std::printf("[inspect] phase=%d processed=%zu reports=%zu aborted=%zu\n",
+    logx::info("", "[inspect] phase=%d processed=%zu reports=%zu aborted=%zu\n",
                 static_cast<int>(orch.phase()), orch.processedCount(),
                 orch.reportCount(), orch.abortedCount());
     if (dryRun) {
-        std::printf("[inspect] dry-run HTTP post count=%zu last_url=%s\n",
+        logx::info("", "[inspect] dry-run HTTP post count=%zu last_url=%s\n",
                     recordingHttp.postCount(),
                     recordingHttp.lastUrl.empty() ? "-" : recordingHttp.lastUrl.c_str());
     }
