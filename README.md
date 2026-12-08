@@ -13,7 +13,7 @@ include/iotbox/          —— 各层接口 + 内联实现（按层分目录）
   presentation/   presentation.h：L1 编解码、端点、Session、Auth、MessageBus、门面；yongyao_codec.h
   business/       business.h：L2 巡检编排/采集/推理/判定；inspection_judge.h
   business/inspection/  rknn_inspector.h：巡检四模型真机推理（依赖 L2 的 IInspector，故放 L2）
-  person/         person_inspector.h（双模型人员检测）；person_worker.h（常驻服务）
+  person/         person_inspector.h（双模型人员检测）；person_orchestrator.h（常驻服务，编排者）
   config/         app_config.h：统一 config.json 装载
   vision/         image_codec.h（解码/JPEG/base64）/ clarity.h / report_image.h / ecc_offset.h / offset_estimator.h / yolo_detect.h / rknn_model.h
 
@@ -23,7 +23,7 @@ src/              —— 各层 .cpp 实现（与 include 同构，apps 放可�
   presentation/   presentation.cpp curl_cli_http.cpp yongyao_codec.cpp
   business/       business.cpp inspection_judge.cpp
   business/inspection/  rknn_inspector.cpp
-  person/         person_config.cpp person_inspector.cpp person_worker.cpp
+  person/         person_config.cpp person_inspector.cpp person_orchestrator.cpp
   config/         app_config.cpp
   vision/         image_codec.cpp clarity.cpp report_image.cpp ecc_offset.cpp yolo_detect.cpp rknn_model.cpp
   apps/           inspect_main.cpp replay_main.cpp lab_main.cpp config_dump.cpp offset_probe.cpp

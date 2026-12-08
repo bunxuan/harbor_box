@@ -118,7 +118,7 @@ if(UNIX AND IOTBOX_WITH_RKNN)
             src/vision/rknn_model.cpp
             src/person/person_inspector.cpp
             src/person/person_config.cpp
-            src/person/person_worker.cpp
+            src/person/person_orchestrator.cpp
         )
         target_include_directories(iotbox_rknn PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include

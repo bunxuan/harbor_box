@@ -1,12 +1,15 @@
 // person_main.cpp — 人员业务常驻入口
 //
-// 一条链路：每 interval 抓一轮 -> 双模型 -> 三类告警 -> cameraAlarm POST。
-// 用法: iotbox_person_main <person.json> [--once] [--interval MS]
+// 一条链路：每 interval 投一拍 tick -> PersonOrchestrator 抓一轮 -> 双模型 -> 三类告警
+//           -> 组 cameraAlarm JSON -> L1 egress 线程 POST。
+// 用法: iotbox_person_main <person.json> [--once] [--interval MS] [--dry-run]
 //   --once        只跑一轮（联调用，不常驻）
 //   --interval MS 临时覆盖配置里的 interval_ms
+//   --dry-run     上报用 RecordingHttpClient，不真 POST
 #include "iotbox/core/json.h"
+#include "iotbox/core/runtime.h"
 #include "iotbox/person/person_config.h"
-#include "iotbox/person/person_worker.h"
+#include "iotbox/person/person_orchestrator.h"
 #include "iotbox/presentation/presentation.h"
 
 #include <atomic>
@@ -14,6 +17,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -22,19 +26,36 @@ using namespace iotbox;
 namespace {
 std::atomic<bool> gStop{false};
 void onSignal(int) { gStop.store(true); }
+
+// person 只有"周期一拍 + 一个出口"，不复用巡检的整张画像，只给 Orchestrator 档
+// 一条深度为 1 的队列：上一拍还在跑时这一拍直接丢（等于旧 loop 的 next = now，不补跑）。
+ResourceProfileSet personProfile() {
+    ResourceProfileSet ps;
+    ps.platform = PlatformId::GENERIC;
+    UnitProfile up;
+    up.kind = UnitKind::ORCHESTRATOR;
+    up.queue.blockSize = 1;
+    up.queue.maxBlocks = 1;
+    up.queue.drop     = DropPolicy::DISCARD_OLDEST;
+    up.thread.initThreads = 1;
+    ps.orchestrator = up;
+    return ps;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <person.json> [--once] [--interval MS]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <person.json> [--once] [--interval MS] [--dry-run]\n", argv[0]);
         return 2;
     }
     const std::string cfgPath = argv[1];
     bool once = false;
+    bool dryRun = false;
     int intervalOverride = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--once") once = true;
+        else if (a == "--dry-run") dryRun = true;
         else if (a == "--interval" && i + 1 < argc) intervalOverride = std::atoi(argv[++i]);
         else { std::fprintf(stderr, "[person] unknown arg: %s\n", a.c_str()); return 2; }
     }
@@ -46,21 +67,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    PersonWorkerConfig wc;
-    wc.nvrIp   = root->at("nvr_ip").asString("");
-    wc.nvrUser = root->at("nvr_username").asString("admin");
-    wc.nvrPass = root->at("nvr_password").asString("");
-    wc.captureWidth  = static_cast<int>(root->at("capture_width").asInt(960));
-    wc.captureHeight = static_cast<int>(root->at("capture_height").asInt(540));
-    wc.intervalMs = intervalOverride > 0 ? intervalOverride
-                                         : static_cast<int>(root->at("interval_ms").asInt(30000));
-    wc.framePoolBytes = static_cast<std::size_t>(
+    PersonOptions opt;
+    opt.nvrIp   = root->at("nvr_ip").asString("");
+    opt.nvrUser = root->at("nvr_username").asString("admin");
+    opt.nvrPass = root->at("nvr_password").asString("");
+    opt.captureWidth  = static_cast<int>(root->at("capture_width").asInt(960));
+    opt.captureHeight = static_cast<int>(root->at("capture_height").asInt(540));
+    opt.framePoolBytes = static_cast<std::size_t>(
                             root->at("frame_pool_bytes").asInt(512 * 1024));
-    wc.reportUrl = root->at("report_url").asString("");
-    wc.token     = root->at("token").asString("");
-    wc.sip       = root->at("sip").asString("");
+    opt.reportUrl = root->at("report_url").asString("");
+    opt.token     = root->at("token").asString("");
+    opt.sip       = root->at("sip").asString("");
 
-    if (wc.nvrIp.empty() || wc.nvrPass.empty()) {
+    const int intervalMs = intervalOverride > 0
+                               ? intervalOverride
+                               : static_cast<int>(root->at("interval_ms").asInt(30000));
+
+    if (opt.nvrIp.empty() || opt.nvrPass.empty()) {
         std::fprintf(stderr, "[person] nvr_ip / nvr_password 未配置\n");
         return 1;
     }
@@ -79,43 +102,79 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[person] channels[%zu] 缺 channel/businessChannel\n", i);
             return 1;
         }
-        wc.channels.push_back(std::move(ch));
+        opt.channels.push_back(std::move(ch));
     }
 
-    if (!parsePersonInspectorConfig(*root, wc.inspector, err)) {
+    if (!parsePersonInspectorConfig(*root, opt.inspector, err)) {
         std::fprintf(stderr, "[person] %s\n", err.c_str());
         return 1;
     }
 
-    CurlCliHttpClient http(15);
-    PersonWorker worker;
-    if (!worker.init(wc, wc.reportUrl.empty() ? nullptr : &http, err)) {
+    // —— 装配：Runtime + 总线 + L1 出口 + PersonOrchestrator ——
+    RuntimeManager rt;
+    rt.init(personProfile());
+
+    MessageBus bus;
+    PresentationLayer layer;
+    JsonPtr noConfig;                       // person 不订 MQTT/HTTP 入站，只要 egress 线程
+    layer.init(noConfig, &bus, nullptr);
+
+    CurlCliHttpClient curlHttp(15);
+    RecordingHttpClient recordingHttp;
+    IHttpClient* http = dryRun ? static_cast<IHttpClient*>(&recordingHttp) : &curlHttp;
+    layer.setHttpClient(http);
+
+    PersonOrchestrator orch;
+    orch.configure(personProfile().orchestrator);
+    orch.init(rt);
+    if (!orch.open(opt, err)) {
         std::fprintf(stderr, "[person] init failed: %s\n", err.c_str());
         return 4;
     }
+    orch.attachEgress(&layer);
 
-    std::printf("[person] nvr=%s interval=%dms channels=%zu report=%s\n",
-                wc.nvrIp.c_str(), wc.intervalMs, wc.channels.size(),
-                wc.reportUrl.empty() ? "(none)" : wc.reportUrl.c_str());
+    layer.start();
+    orch.start();
+
+    std::printf("[person] nvr=%s interval=%dms channels=%zu report=%s%s\n",
+                opt.nvrIp.c_str(), intervalMs, opt.channels.size(),
+                opt.reportUrl.empty() ? "(none)" : opt.reportUrl.c_str(),
+                dryRun ? " (dry-run)" : "");
 
     if (once) {
-        worker.runOnce();
-        const auto s = worker.stats();
-        std::printf("[person] once: captures=%lu alarms=%lu posts=%lu postFail=%lu\n",
-                    s.captures, s.alarms, s.posts, s.postFail);
+        orch.runOnce();
+        layer.stop();                       // egress 线程退出前会把邮箱排干，确保这一轮真的发出去
+        const auto s = orch.stats();
+        std::printf("[person] once: cycles=%lu captures=%lu alarms=%lu sent=%lu drop=%lu egressDropped=%zu\n",
+                    s.cycles, s.captures, s.alarms, s.sent, s.drop, layer.egressDropped());
+        orch.stop();
         return 0;
     }
 
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
-    worker.start();
-    while (!gStop.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    // 周期 tick 由入口产生（框架没有定时器）：post 一拍，然后按 interval 等下一拍。
+    // 队列深度 1 + DISCARD_OLDEST：上一轮没跑完时这一拍被丢弃，不补跑。
+    const std::chrono::milliseconds interval(intervalMs);
+    for (;;) {
+        if (gStop.load()) break;
+        Message tick;
+        tick.type = MsgType::COMMAND;
+        tick.payload.topic = PersonOrchestrator::kTickTopic;
+        orch.post(tick);
+        const auto wake = std::chrono::steady_clock::now() + interval;
+        while (!gStop.load() && std::chrono::steady_clock::now() < wake)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    worker.stop();
-    const auto s = worker.stats();
+
+    orch.requestStop();
+    orch.stop();
+    layer.stop();
+    const auto s = orch.stats();
     std::printf("[person] stopped: cycles=%lu captures=%lu captureFail=%lu "
-                "alarms=%lu posts=%lu postFail=%lu\n",
-                s.cycles, s.captures, s.captureFail, s.alarms, s.posts, s.postFail);
+                "alarms=%lu sent=%lu drop=%lu egressDropped=%zu\n",
+                s.cycles, s.captures, s.captureFail, s.alarms, s.sent, s.drop,
+                layer.egressDropped());
     return 0;
 }

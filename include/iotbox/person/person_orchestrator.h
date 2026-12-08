@@ -1,0 +1,105 @@
+// person_orchestrator.h — 人员业务编排者（与巡检 Orchestrator 同构的最小版）
+//
+// 和 InspectionOrchestrator 一样继承 WorkerUnitBase：1 条输入队列 + profile 给定的常驻线程 +
+// waitPop -> handleNow，自己不起线程、不写 sleep 循环、不自己建上报线程。
+// 区别只在载荷：巡检 handleNow 收 cmd/inspection 派 route；person 收 cmd/person-tick 跑一轮。
+//
+// 周期 tick 由入口产生（框架里没有周期定时器，巡检的 cmd 也是外部 post 的）：
+//   入口 while(!stop) { post(tick); sleep_until(next); }
+//   队列配 maxBlocks=1 + DISCARD_OLDEST —— 上一轮没跑完时这一拍直接丢，
+//   等价于原来 workerLoop 的 "next < now 就 next = now"，不会补跑。
+//
+// 上报不再自己起 egress 线程：组好 cameraAlarm JSON 后交给 L1
+// PresentationLayer::enqueueEgress，由 T-Egress 线程 POST，白拿邮箱背压/失败日志/dry-run。
+#ifndef IOTBOX_PERSON_ORCHESTRATOR_H
+#define IOTBOX_PERSON_ORCHESTRATOR_H
+
+#include "iotbox/core/runtime.h"
+#include "iotbox/person/person_inspector.h"
+
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace iotbox {
+
+class NvrDevice;
+class CurlCliNvrHttpClient;
+class IHttpClient;
+class PresentationLayer;
+
+struct PersonChannelCfg {
+    int         channel = 1;             // NVR 本地通道号
+    std::string businessChannel;         // 上报用的 camera_channel（3402000000132...）
+};
+
+struct PersonOptions {
+    std::string nvrIp;
+    std::string nvrUser = "admin";
+    std::string nvrPass;
+    int         captureWidth  = 960;
+    int         captureHeight = 540;
+    std::size_t framePoolBytes = 512 * 1024;   // 单帧块大小；NVR 池按 4 块
+
+    std::vector<PersonChannelCfg> channels;
+
+    std::string reportUrl;               // cameraAlarm 接口
+    std::string token;                   // 请求头 token
+    std::string sip;                     // device_num
+
+    PersonInspectorConfig inspector;
+};
+
+class PersonOrchestrator final : public WorkerUnitBase {
+public:
+    static constexpr UnitId      kUnitId    = 120;
+    static constexpr const char* kTickTopic = "cmd/person-tick";
+
+    struct Stats {
+        unsigned long cycles = 0;        // 完成的轮次
+        unsigned long captures = 0;      // 成功抓到的帧
+        unsigned long captureFail = 0;
+        unsigned long alarms = 0;        // 生成的告警条数
+        unsigned long sent = 0;          // 交给 egress 队列的条数（实际 HTTP 结果看 L1 日志）
+        unsigned long drop = 0;          // 无出口/直连失败的条数
+    };
+
+    PersonOrchestrator();
+    ~PersonOrchestrator() override;                          // unique_ptr 成员的析构放在 cpp
+
+    UnitId id() const override { return kUnitId; }
+    void   handleNow(Task& t) override;   // 只认 cmd/person-tick
+
+    // 装配期: 建 NVR + 加载模型（不叫 init，避免隐藏 IWorkerUnit::init(RuntimeManager&)）
+    bool open(const PersonOptions& o, std::string& err);
+
+    void attachEgress(PresentationLayer* layer) { egress_ = layer; }   // 首选出口
+    void attachHttp(IHttpClient* http) { http_ = http; }               // 没挂 layer 时兜底直连
+    void requestStop() { stopReq_.store(true); }                       // 让在跑的 cycle 尽快退
+
+    void runOnce();                        // 调试 / --once：同步跑一轮，不经过队列
+    Stats stats() const;
+
+private:
+    void cycle();
+    void report(Json& req, const std::string& alarm, int channel);
+    bool halted() const { return stopReq_.load(); }
+
+    PersonOptions opt_;
+    std::unique_ptr<CurlCliNvrHttpClient> nvrHttp_;
+    std::unique_ptr<NvrDevice>            dev_;
+    PersonInspector                       inspector_;
+
+    PresentationLayer* egress_ = nullptr;
+    IHttpClient*       http_   = nullptr;
+
+    std::atomic<bool> stopReq_{false};
+    std::atomic<unsigned long> cycles_{0}, captures_{0}, captureFail_{0},
+                               alarms_{0}, sent_{0}, drop_{0};
+};
+
+} // namespace iotbox
+
+#endif // IOTBOX_PERSON_ORCHESTRATOR_H
