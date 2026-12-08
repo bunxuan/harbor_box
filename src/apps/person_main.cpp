@@ -154,15 +154,16 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
-    // 周期 tick 由入口产生（框架没有定时器）：post 一拍，然后按 interval 等下一拍。
-    // 队列深度 1 + DISCARD_OLDEST：上一轮没跑完时这一拍被丢弃，不补跑。
+    // 周期 tick 由入口产生（框架没有定时器）：post 一次 = 一次任务（cmd/person-run）。
+    // 队列深度 1 + DISCARD_OLDEST：跑着的时候排队中的旧拍会被新拍覆盖，只跑最新，不补跑。
     const std::chrono::milliseconds interval(intervalMs);
     for (;;) {
         if (gStop.load()) break;
-        Message tick;
-        tick.type = MsgType::COMMAND;
-        tick.payload.topic = PersonOrchestrator::kTickTopic;
-        orch.post(tick);
+        Message task;
+        task.type = MsgType::COMMAND;
+        task.payload.topic = PersonOrchestrator::kRunTopic;
+        if (orch.post(task) != 0)
+            std::fprintf(stderr, "[person] queue rejected (BLOCK 策略才会发生), 本拍未入队\n");
         const auto wake = std::chrono::steady_clock::now() + interval;
         while (!gStop.load() && std::chrono::steady_clock::now() < wake)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));

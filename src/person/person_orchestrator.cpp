@@ -75,13 +75,24 @@ bool PersonOrchestrator::open(const PersonOptions& o, std::string& err) {
 }
 
 void PersonOrchestrator::handleNow(Task& t) {
-    if (t.payload.topic != kTickTopic) return;
+    if (t.payload.topic != kRunTopic) return;
+    // 一次任务 = 一次 run：边界清楚，跑完打一行收口（数量与耗时），
+    // 内部不做 route/unit 分发——person 没有点位/预置位，抓图+推理就在这一拍里。
+    const auto t0 = std::chrono::steady_clock::now();
+    const unsigned long alarmsBefore = alarms_.load();
     cycle();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+    logx::info("person", "task done: cycles=%lu alarms=%lu (%lldms)",
+               cycles_.load(), alarms_.load() - alarmsBefore, static_cast<long long>(ms));
 }
 
 void PersonOrchestrator::runOnce() {
     stopReq_.store(false);
-    cycle();
+    Task t;
+    t.type = MsgType::COMMAND;
+    t.payload.topic = kRunTopic;      // 和队列里那条完全同一条路径，单测/联调不会绕过收口
+    handleNow(t);
 }
 
 void PersonOrchestrator::report(Json& req, const std::string& alarm, int channel) {

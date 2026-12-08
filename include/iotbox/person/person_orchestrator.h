@@ -2,12 +2,12 @@
 //
 // 和 InspectionOrchestrator 一样继承 WorkerUnitBase：1 条输入队列 + profile 给定的常驻线程 +
 // waitPop -> handleNow，自己不起线程、不写 sleep 循环、不自己建上报线程。
-// 区别只在载荷：巡检 handleNow 收 cmd/inspection 派 route；person 收 cmd/person-tick 跑一轮。
+// 区别只在载荷：巡检 handleNow 收 cmd/inspection 派 route；person 收 cmd/person-run 跑一次任务。
 //
 // 周期 tick 由入口产生（框架里没有周期定时器，巡检的 cmd 也是外部 post 的）：
 //   入口 while(!stop) { post(tick); sleep_until(next); }
-//   队列配 maxBlocks=1 + DISCARD_OLDEST —— 上一轮没跑完时这一拍直接丢，
-//   等价于原来 workerLoop 的 "next < now 就 next = now"，不会补跑。
+//   队列配 maxBlocks=1 + DISCARD_OLDEST —— 排队中的旧拍会被新拍覆盖（不补跑），
+//   等价于原来 workerLoop 的 "next < now 就 next = now"，不会补跑，且只跑最新一拍。
 //
 // 上报不再自己起 egress 线程：组好 cameraAlarm JSON 后交给 L1
 // PresentationLayer::enqueueEgress，由 T-Egress 线程 POST，白拿邮箱背压/失败日志/dry-run。
@@ -55,7 +55,7 @@ struct PersonOptions {
 class PersonOrchestrator final : public WorkerUnitBase {
 public:
     static constexpr UnitId      kUnitId    = 120;
-    static constexpr const char* kTickTopic = "cmd/person-tick";
+    static constexpr const char* kRunTopic  = "cmd/person-run";   // 一次任务 = 一次 tick
 
     struct Stats {
         unsigned long cycles = 0;        // 完成的轮次
@@ -70,7 +70,7 @@ public:
     ~PersonOrchestrator() override;                          // unique_ptr 成员的析构放在 cpp
 
     UnitId id() const override { return kUnitId; }
-    void   handleNow(Task& t) override;   // 只认 cmd/person-tick
+    void   handleNow(Task& t) override;   // 只认 cmd/person-run（一次任务）
 
     // 装配期: 建 NVR + 加载模型（不叫 init，避免隐藏 IWorkerUnit::init(RuntimeManager&)）
     bool open(const PersonOptions& o, std::string& err);
