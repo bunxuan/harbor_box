@@ -29,7 +29,6 @@ add_library(iotbox STATIC
     src/core/json.cpp
     src/core/logx.cpp
     src/core/runtime.cpp
-    src/core/iotbox.cpp
     src/config/app_config.cpp
     src/driver/driver.cpp
     src/presentation/presentation.cpp
@@ -37,14 +36,9 @@ add_library(iotbox STATIC
     src/business/yongyao_codec.cpp
     src/business/inspection_judge.cpp
     src/business/business.cpp
-    src/data/data.cpp
 )
 target_include_directories(iotbox PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(iotbox PUBLIC Threads::Threads)
-
-# 端到端演示可执行文件
-add_executable(iotbox_demo src/apps/main.cpp)
-target_link_libraries(iotbox_demo PRIVATE iotbox)
 
 # 实验室单通道真机入口(192.168.31.99 NVR / D1)
 add_executable(iotbox_lab src/apps/lab_main.cpp)
@@ -173,5 +167,4 @@ if(TARGET iotbox_rknn)
         target_link_libraries(iotbox_lab PRIVATE stdc++fs)
     endif()
 endif()
-
 

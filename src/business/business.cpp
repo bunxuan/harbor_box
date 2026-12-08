@@ -2,7 +2,6 @@
 #include "iotbox/business/business.h"
 #include "iotbox/core/logx.h"
 #include "iotbox/vision/offset_estimator.h"
-#include "iotbox/data/data.h"     // StorageUnit 的 post 在编排联动里被调用, 需要其完整定义
 
 #include <chrono>
 #include <cmath>

@@ -1,46 +1,44 @@
 # RK3568/3588 边缘巡检盒子 — 软件框架源码（方案 C：媒体即设备）
 
 配套《RK3568_3588边缘巡检盒子_软件架构设计_V1.0.docx》与 `docs/` 下三份设计文档的**完整 C++17 源码**。
-头文件与实现仅依赖标准库 + 线程库即可编译运行；真实硬件/网络后端（Boost.Asio / ZLMediaKit / RKNN / MPP / RGA）
-全部隔离在 `IPlatformHal`、`IDevice`、编解码器等接口之后，以软件仿真实现端到端跑通，生产落地时**只替换驱动内部实现，接口与上层不动**。
+真实硬件/网络后端（NVR ISAPI / RKNN / MPP / RGA）通过 `IDevice`、`IFrameSource`、`IPlatformHal` 等接口接入；
+巡检链已在 RK3588 上跑真实 NVR 抓图 + RKNN 推理，person 链（人员闯入/安全帽/跌倒）独立走 NVR HTTP 抓图 + 双模型。
 
 ## 目录结构
 
 ```
 include/iotbox/          —— 各层接口 + 内联实现（按层分目录）
-  iotbox.h        伞形头（包含顺序即依赖方向） + 装配根 IotBox
   core/           json.h 极简 JSON；common.h 统一类型；queues.h 队列；runtime.h Actor/运行时
   driver/         driver.h：IDevice / IFrameSource / FrameBlockPool / 设备与 HAL
   presentation/   presentation.h：L1 编解码、端点、Session、Auth、MessageBus、门面
-  business/       business.h：L2 编排/采集/推理/判定；yongyao_codec.h；inspection_judge.h
-  data/           data.h：WriteTask + 时序/媒体/配置/事件日志 + StorageUnit
+  business/       business.h：L2 巡检编排/采集/推理/判定；yongyao_codec.h；inspection_judge.h
+  person/         person_inspector.h（双模型人员检测）；person_worker.h（常驻服务）
   config/         app_config.h：统一 config.json 装载
-  vision/         ecc_offset.h / ecc_offset_estimator.h / offset_estimator.h / rknn_inspector.h
+  vision/         frame_image.h / ecc_offset.h / ecc_offset_estimator.h / rknn_inspector.h / yolo_detect.h / rknn_model.h
 
 src/              —— 各层 .cpp 实现（与 include 同构，apps 放可执行入口）
-  core/           json.cpp runtime.cpp iotbox.cpp
+  core/           json.cpp logx.cpp runtime.cpp
   driver/         driver.cpp
   presentation/   presentation.cpp curl_cli_http.cpp
   business/       business.cpp yongyao_codec.cpp inspection_judge.cpp
-  data/           data.cpp
+  person/         person_config.cpp person_inspector.cpp person_worker.cpp
   config/         app_config.cpp
-  vision/         ecc_offset.cpp ecc_offset_estimator.cpp rknn_inspector.cpp
-  apps/           main.cpp lab_main.cpp config_dump.cpp inspect_main.cpp replay_main.cpp offset_probe.cpp
+  vision/         frame_image.cpp ecc_offset.cpp ecc_offset_estimator.cpp rknn_inspector.cpp yolo_detect.cpp rknn_model.cpp
+  apps/           inspect_main.cpp replay_main.cpp lab_main.cpp config_dump.cpp offset_probe.cpp
+                  person_main.cpp person_lab.cpp person_probe.cpp
 
-CMakeLists.txt    —— 静态库 iotbox + iotbox_demo / iotbox_config_dump / iotbox_inspect
-config/           —— 统一配置目录：config.json + camera/model/calibration + standard/
-docs/             —— 架构设计文档 / 类交互设计 / 交互下钻设计 / app_config.md
-diagrams/         —— class_diagram.mmd（Mermaid 类图）
-_legacy/          —— 早期单文件骨架存档（iotbox_skeleton.cpp / compile_check.cpp，仅备查）
+CMakeLists.txt    —— 静态库 iotbox / iotbox_vision / iotbox_rknn；入口 iotbox_inspect / iotbox_replay /
+                    iotbox_lab / iotbox_config_dump / iotbox_offset_probe / iotbox_person_{main,lab,probe} / yongyao_test
+config/           —— 统一配置目录：config.json + camera/model/calibration + standard/ + person_*.json
+docs/             —— 架构设计文档 / 类交互设计 / 交互下钻设计 / app_config.md / person_probe 结果
 ```
 
 ## 构建与运行
 
 ```bash
-# 本机（标准库即可，硬件后端为软件仿真）
+# 本机（标准库即可，部分 target 需要板端 OpenCV/RKNN）
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/iotbox_demo
 ./build/iotbox_config_dump config/config.json
 
 # 生产巡检入口（板端，需 OpenCV + RKNN）
@@ -61,13 +59,7 @@ cmake --build build-arm -j
 - 编了 `iotbox_vision` 就挂 `EccOffsetEstimator`，否则启动打印 `offset=DISABLED`，`dx/dy` 固定 0；
 - `--synthetic` 不接 NVR，用合成帧跑链路（与 `--rknn` 互斥）。
 
-`iotbox_demo` 三段演示：
-
-- **A · 盒子装配冒烟**：`IotBox.boot/run/shutdown`，打印设备数、泵帧数、检测命中、告警数、事件落盘数，并生成 `iotbox_data_event.log` 供质量倒查。
-- **B · 永耀巡检全链路**：命令经 `YongYaoCodec` 归一 → 编排者事件推进 → `YyCaptureUnit`（goto/驻留/清晰度重试）→ `YyInferUnit` → `InspectionJudge` → 上报；含中途停止中止。
-- **C · 帧池并发**：独立验证 `FrameBlockPool` 的 `acquire/retain/release` 引用计数归零回池，以及 `epoch` 复用后**陈旧句柄 release 被安全忽略（防 ABA）**。
-
-组件级断言测试：`yongyao_test`（协议/判定/采图/执行单元全链路，47 项，退出码即结果）。
+组件级断言测试：`yongyao_test`（协议/判定/采图/执行单元全链路，50 项，退出码即结果）。
 
 ## 设计要点速记
 
@@ -109,7 +101,6 @@ cmake --build build-arm -j
 | `IpcCameraDevice::grab` | 写入合成帧 | RTSP 拉流 + 硬解写入 `FrameBlockPool` |
 | `NvrDevice / PtzDevice / MqttChannelDevice` | 代表通道 / 指令回显 | GB28181 / ONVIF / MQTT SDK |
 | `JsonLineCodec / IEndpoint` | 进程内注入入站消息 | Boost.Asio 承载 WebSocket/HTTP/MQTT |
-| 四类 Store / `StorageUnit` | 追加文本文件 | SQLite/时序库/对象存储 |
 | `AuthService` | 设备 Token + 白名单 | 完整 JWT RBAC（对接云端） |
 
 > 注：本机无 C++ 编译器与 LibreOffice，源码经 Python 静态校验（括号/包含守卫配平、跨头类型引用闭包、

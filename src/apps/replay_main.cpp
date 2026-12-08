@@ -15,7 +15,9 @@
 //
 // 不连 NVR/PTZ；用 ReplayNvrDevice 把 channel+preset 映射到 JPEG，
 // 后面 YyCaptureUnit -> YyInferUnit -> InspectionJudge 原样复用。
-#include "iotbox/iotbox.h"
+#include "iotbox/core/json.h"
+#include "iotbox/business/business.h"
+#include "iotbox/business/yongyao_codec.h"
 #include "iotbox/config/app_config.h"
 #include "iotbox/vision/ecc_offset_estimator.h"
 #include "iotbox/vision/frame_image.h"

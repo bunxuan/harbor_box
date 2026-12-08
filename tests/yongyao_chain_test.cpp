@@ -8,7 +8,9 @@
 #include <string>
 #include <thread>
 
-#include "iotbox/iotbox.h"
+#include "iotbox/core/json.h"
+#include "iotbox/business/business.h"
+#include "iotbox/business/yongyao_codec.h"
 
 using namespace iotbox;
 using namespace std::chrono_literals;

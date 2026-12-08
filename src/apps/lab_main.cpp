@@ -14,7 +14,9 @@
 // --rknn       真实 RKNN 推理；未用 OpenCV+RKNN 构建时直接报错退出，不静默退回 Mock
 // --channel N  指定本地通道号
 #include "iotbox/config/app_config.h"
-#include "iotbox/iotbox.h"
+#include "iotbox/core/json.h"
+#include "iotbox/business/business.h"
+#include "iotbox/business/yongyao_codec.h"
 #include "iotbox/vision/ecc_offset_estimator.h"
 #ifdef IOTBOX_LAB_WITH_RKNN
 #include "iotbox/vision/rknn_inspector.h"

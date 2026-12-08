@@ -12,7 +12,9 @@
 #include "iotbox/config/app_config.h"
 #include "iotbox/vision/ecc_offset_estimator.h"
 #include "iotbox/vision/frame_image.h"
-#include "iotbox/iotbox.h"
+#include "iotbox/core/json.h"
+#include "iotbox/business/business.h"
+#include "iotbox/business/yongyao_codec.h"
 #include "iotbox/vision/rknn_inspector.h"
 
 #include <algorithm>
