@@ -10,12 +10,13 @@
 // --dry-run   报告用 RecordingHttpClient，不真的 POST（本地验证用）。
 // 生产推理走真实 NVR 抓图；NvrDevice 的合成帧不是 JPEG/BGR，不能喂 RKNN。
 #include "iotbox/config/app_config.h"
-#include "iotbox/vision/ecc_offset_estimator.h"
-#include "iotbox/vision/frame_image.h"
+#include "iotbox/vision/ecc_offset.h"
+#include "iotbox/vision/clarity.h"
+#include "iotbox/vision/report_image.h"
 #include "iotbox/core/json.h"
 #include "iotbox/business/business.h"
 #include "iotbox/presentation/yongyao_codec.h"
-#include "iotbox/vision/rknn_inspector.h"
+#include "iotbox/business/inspection/rknn_inspector.h"
 
 #include <algorithm>
 #include <chrono>

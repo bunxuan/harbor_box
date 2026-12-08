@@ -64,8 +64,9 @@ if(UNIX AND IOTBOX_WITH_RKNN)
     if(OPENCV4_FOUND)
         add_library(iotbox_vision STATIC
             src/vision/ecc_offset.cpp
-            src/vision/ecc_offset_estimator.cpp
-            src/vision/frame_image.cpp
+            src/vision/image_codec.cpp
+            src/vision/clarity.cpp
+            src/vision/report_image.cpp
             src/vision/yolo_detect.cpp
         )
         target_include_directories(iotbox_vision PUBLIC
@@ -100,7 +101,7 @@ if(UNIX AND IOTBOX_WITH_RKNN)
 
     if(OPENCV4_FOUND AND RKNN_INCLUDE_DIR AND RKNN_LIBRARY)
         add_library(iotbox_rknn STATIC
-            src/vision/rknn_inspector.cpp
+            src/business/inspection/rknn_inspector.cpp
             src/vision/rknn_model.cpp
             src/person/person_inspector.cpp
             src/person/person_config.cpp
@@ -167,4 +168,3 @@ if(TARGET iotbox_rknn)
         target_link_libraries(iotbox_lab PRIVATE stdc++fs)
     endif()
 endif()
-

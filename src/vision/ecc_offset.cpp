@@ -1,10 +1,20 @@
 #include "iotbox/vision/ecc_offset.h"
 
+#include "iotbox/vision/image_codec.h"
+
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace iotbox {
 namespace {
@@ -24,6 +34,13 @@ cv::Mat toGray8(const cv::Mat& src) {
         gray = tmp;
     }
     return gray;
+}
+
+bool readFile(const std::string& path, std::vector<unsigned char>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return !out.empty();
 }
 
 } // namespace
@@ -98,6 +115,69 @@ bool computeEccOffset(const cv::Mat& standardBgr,
     dx = warp.at<float>(0, 2) / static_cast<float>(scale);
     dy = warp.at<float>(1, 2) / static_cast<float>(scale);
     if (cc) *cc = correlation;
+    return true;
+}
+
+// ==================================================================
+//  EccOffsetEstimator：标准图按路径缓存，抓图从帧池解码后估计
+// ==================================================================
+struct EccOffsetEstimator::Impl {
+    std::mutex mtx;
+    std::unordered_map<std::string, cv::Mat> standards;
+};
+
+EccOffsetEstimator::EccOffsetEstimator() : impl_(std::make_unique<Impl>()) {}
+EccOffsetEstimator::~EccOffsetEstimator() = default;
+
+bool EccOffsetEstimator::estimate(const FrameHandle& frame, FrameBlockPool& pool,
+                                  const std::string& standardImagePath,
+                                  float& dx, float& dy) {
+    dx = 0.f;
+    dy = 0.f;
+    if (standardImagePath.empty()) return false;
+
+    cv::Mat standard;
+    {
+        std::lock_guard<std::mutex> g(impl_->mtx);
+        auto it = impl_->standards.find(standardImagePath);
+        if (it == impl_->standards.end()) {
+            std::vector<unsigned char> bytes;
+            if (!readFile(standardImagePath, bytes)) {
+                std::fprintf(stderr, "[offset] standard image not found: %s\n",
+                             standardImagePath.c_str());
+                return false;
+            }
+            cv::Mat raw(1, static_cast<int>(bytes.size()), CV_8UC1,
+                        bytes.data());
+            cv::Mat img = cv::imdecode(raw, cv::IMREAD_COLOR);
+            if (img.empty()) {
+                std::fprintf(stderr, "[offset] decode standard failed: %s\n",
+                             standardImagePath.c_str());
+                return false;
+            }
+            it = impl_->standards.emplace(standardImagePath, img).first;
+        }
+        standard = it->second;   // 浅拷贝；缓存项之后只读
+    }
+
+    cv::Mat capture;
+    if (!decodeFrameToBgr(frame, pool, capture)) {
+        std::fprintf(stderr, "[offset] decode capture frame failed\n");
+        return false;
+    }
+
+    std::string err;
+    double cc = 0.0;
+    if (!computeEccOffset(standard, capture, dx, dy, &cc, &err)) {
+        std::fprintf(stderr, "[offset] ECC failed: %s\n", err.c_str());
+        return false;
+    }
+
+    if (std::getenv("IOTBOX_OFFSET_DEBUG")) {
+        std::fprintf(stderr, "[offset] %s cc=%.8f dx=%.4f dy=%.4f\n",
+                     standardImagePath.c_str(), cc,
+                     static_cast<double>(dx), static_cast<double>(dy));
+    }
     return true;
 }
 

@@ -1,4 +1,4 @@
-#include "iotbox/vision/rknn_inspector.h"
+#include "iotbox/business/inspection/rknn_inspector.h"
 
 #include "iotbox/driver/driver.h"
 #include "iotbox/vision/rknn_model.h"

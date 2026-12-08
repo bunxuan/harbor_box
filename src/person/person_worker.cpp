@@ -4,9 +4,8 @@
 #include "iotbox/core/logx.h"
 #include "iotbox/driver/driver.h"
 #include "iotbox/presentation/presentation.h"
-#include "iotbox/vision/frame_image.h"
+#include "iotbox/vision/image_codec.h"
 
-#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <chrono>
@@ -47,12 +46,10 @@ std::string encodeFrame(const cv::Mat& bgr, const std::vector<PersonDetection>& 
                       cv::Point(static_cast<int>(d.x2), static_cast<int>(d.y2)),
                       cv::Scalar(0, 255, 0), 2);
     }
-    std::vector<unsigned char> jpeg;
-    const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, 85};
-    if (!cv::imencode(".jpg", out, jpeg, params)) return std::string();
-    return base64Encode(jpeg);
+    std::string b64;
+    if (!jpegBase64(out, 85, b64)) return std::string();
+    return b64;
 }
-
 } // namespace
 
 struct PersonWorker::Impl {
