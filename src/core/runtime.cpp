@@ -4,9 +4,9 @@
 namespace iotbox {
 
 void WorkerUnitBase::init(RuntimeManager& rt) {
-    // 输入队列按 MPMC 建块数组: 可能有多个上游单元向本单元 post。
-    // (SPSC 优化留给单上游热路径, 由装配期按需改用 createQueue<..>(SPSC))
-    input_ = rt.createQueue<Task>(profile_.queue, QueueMode::MPMC);
+    // 输入队列一律按块数组建: 一个单元可能有多个上游单元向它 post(cmd + 事件 + 停止信号)。
+    //   秒级速率下 mutex 竞争测不出来, 不为此再维护一套无锁实现。
+    input_ = rt.createQueue<Task>(profile_.queue);
     threads_ = profile_.thread.initThreads ? profile_.thread.initThreads : 1u;
 }
 

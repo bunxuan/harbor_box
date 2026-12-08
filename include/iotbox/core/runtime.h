@@ -125,37 +125,14 @@ public:
     void init(const ResourceProfileSet& ps) { profiles_ = ps; }   // 只记画像, 不起线程
     const ResourceProfileSet& profiles() const { return profiles_; }
 
-    // 缓冲侧：冷热分层选队列实现, 统一以 QueueHandle 交出。
-    //   SPSC -> SpscRing(编译期容量; G-3: 按 profile.blockSize 就近取 2 的幂档位)
-    //   MPMC -> BlockArrayQueue(动态块数组, 冷路径/突发/需背压)
-    //   注: SPSC 无 DropPolicy —— 满即 tryPush 返回 false, 由调用方(生产者)按背压处理;
-    //       故 maxBlocks/drop 仅对 MPMC 分支有意义。
+    // 缓冲侧：装配期唯一建队列的地方, 统一交出 BlockArrayQueue(mutex + 块数组, 可 MPMC)。
+    //   block/maxBlocks/drop 三项直接取自 UnitProfile.queue。
     template <class T>
-    QueueHandle<T> createQueue(const QueueProfile& p, QueueMode mode) {
-        if (mode == QueueMode::SPSC) {
-            const std::size_t want = nextPow2Clamp(p.blockSize);   // 就近取 2 的幂档位
-            switch (want) {
-                case 64:    return std::make_shared<SpscRing<T, 64>>();
-                case 128:   return std::make_shared<SpscRing<T, 128>>();
-                case 256:   return std::make_shared<SpscRing<T, 256>>();
-                case 512:   return std::make_shared<SpscRing<T, 512>>();
-                case 1024:  return std::make_shared<SpscRing<T, 1024>>();
-                case 2048:  return std::make_shared<SpscRing<T, 2048>>();
-                default:    return std::make_shared<SpscRing<T, 4096>>();
-            }
-        }
-        return std::make_shared<BlockArrayQueue<T>>(
-            p.blockSize, p.maxBlocks, p.drop, QueueMode::MPMC);// 冷路径: 块数组
+    QueueHandle<T> createQueue(const QueueProfile& p) {
+        return std::make_shared<BlockArrayQueue<T>>(p.blockSize, p.maxBlocks, p.drop);
     }
 
 private:
-    // G-3: 把期望 block 数就近上取到支持的 2 的幂档位 [64..4096]。
-    static std::size_t nextPow2Clamp(std::uint32_t v) {
-        std::size_t p = 64;
-        while (p < static_cast<std::size_t>(v) && p < 4096) p <<= 1;
-        return p;
-    }
-
     ResourceProfileSet profiles_{};
 };
 

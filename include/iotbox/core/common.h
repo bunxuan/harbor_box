@@ -52,7 +52,6 @@ enum class ProtocolId  { MQTT, HTTP, WEBSOCKET, PRIVATE_TCP,        // L1 信令
                          RTSP, GB28181, ONVIF };                    // L3 媒体/现场协议
 enum class DeviceType  { CAMERA, NVR, PTZ, SENSOR, ACTUATOR, CHANNEL };
 enum class DeviceState { ONLINE, OFFLINE, FAULT, UNKNOWN };
-enum class QueueMode   { SPSC, MPMC };                              // 队列并发形态
 enum class DropPolicy  { DISCARD_OLDEST, DISCARD_NEWEST, BLOCK };   // 背压策略显式(硬规约#5)
 enum class Permission  { NONE, READ, CONTROL, OPERATOR, ADMIN };    // RBAC 五级角色
 enum class PlatformId  { RK3568, RK3576, RK3588, GENERIC };         // 芯片档位
