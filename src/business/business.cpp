@@ -430,12 +430,32 @@ void PresetCapturer::attach(IPresetCamera* cam, IDeviceControlService* ctl, Devi
 bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
                                    YyCaptureMeta& meta,
                                    const std::string& standardImagePath) {
-    if (!cam_ || !ctl_) return false;
+    // 结果行(耗时/清晰度/尝试次数/偏移)在采图内部收口: 每次重拍的代价只有这里清楚;
+    //   调用方 doRun 只保留"路线级"进度行, 主干不再为日志留临时变量。
+    const auto t0 = std::chrono::steady_clock::now();
+    auto logResult = [&](bool ok) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        if (ok) {
+            std::printf("[capture] preset %d: ok clarity=%.0f attempts=%d dx=%.2f dy=%.2f (%lldms)\n",
+                        presetSn, static_cast<double>(meta.clarity),
+                        static_cast<int>(meta.attempts),
+                        static_cast<double>(meta.dx), static_cast<double>(meta.dy),
+                        static_cast<long long>(ms));
+        } else {
+            std::printf("[capture] preset %d: FAILED (no frame) after %d attempt(s) (%lldms)\n",
+                        presetSn, static_cast<int>(meta.attempts), static_cast<long long>(ms));
+        }
+    };
+    if (!cam_ || !ctl_) { logResult(false); return false; }
     Json a = Json::object();
     a["action"] = Json("gotoPreset");
     a["channel"] = Json(static_cast<std::int64_t>(channel));
     a["presetSn"] = Json(static_cast<std::int64_t>(presetSn));
-    if (ctl_->control(cameraId_, "gotoPreset", makeJson(std::move(a))) != 0) return false;
+    if (ctl_->control(cameraId_, "gotoPreset", makeJson(std::move(a))) != 0) {
+        logResult(false);
+        return false;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.dwellMs));
 
     for (int attempt = 1; attempt <= cfg_.maxRetries; ++attempt) {
@@ -469,10 +489,12 @@ bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
                 std::printf("[capture] preset %d last attempt clarity %.0f < %.0f, use anyway (same as python)\n",
                             presetSn, static_cast<double>(meta.clarity),
                             static_cast<double>(cfg_.clarityThreshold));
+            logResult(true);
             return true;
         }
         if (pool_) pool_->release(fh);                            // 模糊帧归池, 再拍
     }
+    logResult(false);
     return false;
 }
 
@@ -510,6 +532,59 @@ void YyCaptureUnit::handleNow(Task& t) {
     doRun(*t.payload.json);
 }
 
+// "bus 2..13" / "bus 17..28 + 122..127": 组内 busId 常不连续(preset4 = 17..28 + 122..127),
+//   逐段压缩比 "bus 17..127" 更不容易被读成 111 个点; 空组给 "bus -"。
+static std::string pointsSpan(Json& points) {
+    const std::size_t n = points.size();
+    if (n == 0) return "bus -";
+    std::string out = "bus ";
+    std::size_t segStart = 0;
+    bool firstSeg = true;
+    for (std::size_t i = 1; i <= n; ++i) {
+        bool segEnd = (i == n);
+        if (!segEnd) {
+            const std::int64_t cur  = points[i].at("busId").asInt(0);
+            const std::int64_t prev = points[i - 1].at("busId").asInt(0);
+            segEnd = (cur != prev + 1);
+        }
+        if (!segEnd) continue;
+        const std::int64_t lo = points[segStart].at("busId").asInt(0);
+        const std::int64_t hi = points[i - 1].at("busId").asInt(0);
+        char buf[48];
+        if (lo == hi) std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(lo));
+        else std::snprintf(buf, sizeof(buf), "%lld..%lld",
+                           static_cast<long long>(lo), static_cast<long long>(hi));
+        if (!firstSeg) out += " + ";
+        out += buf;
+        firstSeg = false;
+        segStart = i;
+    }
+    return out;
+}
+
+// 一帧的移交只有一次机会: 句柄随 evt/yy-captured 转交编排者, 队列满则当场归池。
+static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
+                         const std::string& routeId, int ch, int sn,
+                         Json& points, bool ok, const YyCaptureMeta& meta, FrameHandle fh) {
+    Task ev;
+    ev.type = MsgType::EVENT;
+    ev.payload.topic = "evt/yy-captured";
+    Json r = Json::object();
+    r["routeId"]  = Json(routeId);
+    r["presetSn"] = Json(static_cast<std::int64_t>(sn));
+    r["channel"]  = Json(static_cast<std::int64_t>(ch));
+    r["ok"]       = Json(ok);
+    r["clarity"]  = Json(static_cast<double>(meta.clarity));
+    r["attempts"] = Json(static_cast<std::int64_t>(meta.attempts));
+    r["dx"]       = Json(static_cast<double>(meta.dx));
+    r["dy"]       = Json(static_cast<double>(meta.dy));
+    r["points"]   = points;              // 原样转交: 编排者据此逐点判定+上报
+    ev.payload.json = makeJson(std::move(r));
+    if (ok) packHandle(ev, fh);
+    const int posted = orch ? orch->post(ev) : -1;
+    if (posted != 0 && ok && pool) pool->release(fh);   // 队列满/无编排者: 归还句柄
+}
+
 void YyCaptureUnit::doRun(Json& p) {
     const std::string routeId = p.at("routeId").asString("");
     const int ch = static_cast<int>(p.at("channel").asInt(1));
@@ -518,63 +593,27 @@ void YyCaptureUnit::doRun(Json& p) {
     // 整条路线在本线程顺序执行; 每个物理预置位之间检查中止标志(编排者跨线程直接置位)。
     // groups 已由编排者按 presetSn 归并: 一个 group = 一次 goto/抓图/ECC/推理,
     //   其下 points 是该物理位要判定的业务点(1~18 个)。一帧只服务一次推理, 无需按点数 retain。
-    std::size_t ptsGroups = 0, nPoints = 0;
-    for (std::size_t i = 0; i < presets.size(); ++i) {
+    // i 声明在循环外: 中止时它就是已处理的组数, 收口日志不必再养一个计数器。
+    std::size_t i = 0, served = 0;
+    for (; i < presets.size(); ++i) {
         if (abortReq_.load()) break;
         Json& g = presets[i];
         const int sn = static_cast<int>(g.at("presetSn").asInt());
-        const std::string standardImg = g.at("standardImg").asString("");
-        const std::size_t nPts = static_cast<std::size_t>(g.at("points").size());
-        int busLo = 0, busHi = 0;
-        if (nPts) {
-            busLo = static_cast<int>(g["points"][0].at("busId").asInt(0));
-            busHi = static_cast<int>(g["points"][nPts - 1].at("busId").asInt(0));
-        }
-        ++ptsGroups;
-        nPoints += nPts;
+        const std::size_t nPts = static_cast<std::size_t>(g["points"].size());
 
         // 进度行: 采图是整条流程最慢的一段(秒级), 没有这行就只能等 route 收口才知道卡在哪
-        std::printf("[capture] (%zu/%zu) preset %d: %zu point(s) bus %d..%d, goto/snapshot...\n",
-                    i + 1, presets.size(), sn, nPts, busLo, busHi);
-        const auto t0 = std::chrono::steady_clock::now();
+        std::printf("[capture] (%zu/%zu) preset %d: %zu point(s) %s, goto/snapshot...\n",
+                    i + 1, presets.size(), sn, nPts, pointsSpan(g["points"]).c_str());
+        served += nPts;
 
         FrameHandle fh;
         YyCaptureMeta meta;
-        const bool ok = capturer_.capturePreset(ch, sn, fh, meta, standardImg);
+        const bool ok = capturer_.capturePreset(ch, sn, fh, meta, g.at("standardImg").asString(""));
         if (ok) ++captured_;
-
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0).count();
-        if (ok) {
-            std::printf("[capture] preset %d: ok clarity=%.0f attempts=%d dx=%.2f dy=%.2f (%lldms)\n",
-                        sn, static_cast<double>(meta.clarity), static_cast<int>(meta.attempts),
-                        static_cast<double>(meta.dx), static_cast<double>(meta.dy),
-                        static_cast<long long>(ms));
-        } else {
-            std::printf("[capture] preset %d: FAILED (no frame) after %d attempt(s) (%lldms)\n",
-                        sn, static_cast<int>(meta.attempts), static_cast<long long>(ms));
-        }
-
-        Task ev;
-        ev.type = MsgType::EVENT;
-        ev.payload.topic = "evt/yy-captured";
-        Json r = Json::object();
-        r["routeId"]  = Json(routeId);
-        r["presetSn"] = Json(static_cast<std::int64_t>(sn));
-        r["channel"]  = Json(static_cast<std::int64_t>(ch));
-        r["ok"]       = Json(ok);
-        r["clarity"]  = Json(static_cast<double>(meta.clarity));
-        r["attempts"] = Json(static_cast<std::int64_t>(meta.attempts));
-        r["dx"]       = Json(static_cast<double>(meta.dx));
-        r["dy"]       = Json(static_cast<double>(meta.dy));
-        r["points"]   = g["points"];              // 原样转交: 编排者据此逐点判定+上报
-        ev.payload.json = makeJson(std::move(r));
-        if (ok) packHandle(ev, fh);
-        const int posted = orch_ ? orch_->post(ev) : -1;
-        if (posted != 0 && ok && pool_) pool_->release(fh);   // 队列满/无编排者: 归还句柄
+        emitCaptured(orch_, pool_, routeId, ch, sn, g["points"], ok, meta, fh);
     }
     std::printf("[capture] route %s: %zu preset(s) -> service %zu point(s)\n",
-                routeId.c_str(), ptsGroups, nPoints);
+                routeId.c_str(), i, served);
 
     // 跑完/中止都回 1 号预置位(由本单元执行, 不占编排者线程)
     capturer_.goHome(ch);
