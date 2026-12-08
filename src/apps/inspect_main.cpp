@@ -9,15 +9,11 @@
 //
 // --dry-run   报告用 RecordingHttpClient，不真的 POST（本地验证用）。
 // 生产推理走真实 NVR 抓图；NvrDevice 的合成帧不是 JPEG/BGR，不能喂 RKNN。
-#include "iotbox/config/app_config.h"
-#include "iotbox/core/logx.h"
-#include "iotbox/vision/ecc_offset.h"
-#include "iotbox/vision/clarity.h"
-#include "iotbox/vision/report_image.h"
+#include "inspection_assembly.h"
+
 #include "iotbox/core/json.h"
-#include "iotbox/business/business.h"
+#include "iotbox/core/logx.h"
 #include "iotbox/presentation/yongyao_codec.h"
-#include "iotbox/business/inspection/rknn_inspector.h"
 
 #include <algorithm>
 #include <atomic>
@@ -47,13 +43,6 @@ std::string readText(const std::string& path, std::string& err) {
     }
     return std::string((std::istreambuf_iterator<char>(f)),
                        std::istreambuf_iterator<char>());
-}
-
-PlatformId parsePlatform(const std::string& p) {
-    if (p == "rk3568") return PlatformId::RK3568;
-    if (p == "rk3576") return PlatformId::RK3576;
-    if (p == "rk3588") return PlatformId::RK3588;
-    return PlatformId::GENERIC;
 }
 
 } // namespace
@@ -89,132 +78,38 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, iotboxInspectSignal);
     std::signal(SIGTERM, iotboxInspectSignal);
 
-    // —— 1) 统一配置装载（config.json 是唯一入口） ——
-    AppConfig cfg;
+    // —— 1) 先只读一次配置拿 log_file，让装配期的日志也能落盘 ——
     std::string err;
-    if (!loadAppConfig(configPath, cfg, err)) {
-        logx::warn("", "[inspect] config load failed: %s\n", err.c_str());
-        return 1;
+    {
+        AppConfig boot;
+        if (loadAppConfig(configPath, boot, err) && !boot.logFile.empty()) {
+            if (!logx::setFile(boot.logFile.c_str(), boot.logMaxBytes, boot.logBackups))
+                logx::warn("", "[inspect] log file open failed: %s", boot.logFile.c_str());
+        }
     }
-    if (cfg.synthetic) {
-        logx::warn("",
-                     "[inspect] nvr_synthetic=true 是旧合成链路，不能喂 RKNN；"
-                     "请用真实 NVR 或 iotbox_replay\n");
+
+    // —— 2) 装配：配置/NVR/Runtime/Orchestrator/RKNN/采图/推理 ——
+    apps::AssemblyOptions opt;
+    opt.configPath = configPath;
+    opt.wantRknn   = true;
+    opt.deviceName = "production-nvr";
+
+    apps::InspectionAssembly a;
+    if (!a.build(opt, err)) {
+        logx::warn("", "[inspect] %s", err.c_str());
         return 3;
     }
+    AppConfig& cfg = a.cfg;
+    MessageBus& bus = a.bus;
+    InspectionOrchestrator& orch = a.orch;
+    DeviceManager& devices = a.devices;
 
-    // 日志落盘: 控制台照旧, 同时追加到文件(自动滚动); 失败不致命, 只提示一句
-    if (!cfg.logFile.empty()) {
-        if (!logx::setFile(cfg.logFile.c_str(), cfg.logMaxBytes, cfg.logBackups))
-            logx::warn("", "[inspect] log file open failed: %s\n", cfg.logFile.c_str());
-    }
-
-    logx::info("", "[inspect] config=%s platform=%s\n", cfg.configPath.c_str(), cfg.platform.c_str());
-    logx::info("", "[inspect] nvr=%s capture=%dx%d dwell=%dms retries=%d clarity=%.1f\n",
-                cfg.nvrIp.c_str(), cfg.captureWidth, cfg.captureHeight,
-                cfg.dwellMs, cfg.maxRetries, static_cast<double>(cfg.clarityThreshold));
-    logx::info("", "[inspect] calibration=%zu points, camera map=%zu, standard=%s\n",
-                cfg.calibrations.size(), cfg.cameraChannels.size(), cfg.standardRoot.c_str());
-    logx::info("", "[inspect] mqtt topic=%s, model platform=%s\n",
-                cfg.mqttTopic.c_str(), cfg.platform.c_str());
-
-    if (cfg.nvrIp.empty()) {
-        logx::warn("", "[inspect] nvr_ip empty; set it in config.json\n");
-        return 3;
-    }
-
-    // —— 2) 设备：生产 NVR ——
-    CurlCliNvrHttpClient nvrHttp(cfg.nvrUsername, cfg.nvrPassword, 10);
-    auto dev = std::make_unique<NvrDevice>(
-        static_cast<std::uint32_t>(cfg.poolSlots), cfg.frameBytes);
-    NvrDevice* cam = dev.get();
-    cam->setHttpClient(&nvrHttp);
-    cam->configureNvr(cfg.nvrIp, cfg.nvrUsername, cfg.nvrPassword, 1,
-                      cfg.captureWidth, cfg.captureHeight);
-    DeviceConfig dc;
-    dc.id = 7001;
-    dc.name = "production-nvr";
-    dc.type = DeviceType::NVR;
-    cam->open(dc);
-
-    DeviceManager devices;
-    devices.registerDevice(std::move(dev));
-    DeviceControlService control;
-    control.attach(&devices);
-
-    // —— 3) 运行时与编排器 ——
-    RuntimeManager rt;
-    DefaultProfileProvider prof;
-    ResourceProfileSet ps = prof.forPlatform(parsePlatform(cfg.platform));
-    ps.detect.thread.initThreads = 1;      // RKNN context 单线程，避免多线程共享问题
-    rt.init(ps);
-
-    MessageBus bus;
-    InspectionOrchestrator orch;
-    orch.configure(ps.orchestrator);
-    orch.init(rt);
-    orch.attach(rt, &devices, &bus, &control);
-    orch.setReportToken(cfg.token);
-    orch.setStandardRoot(cfg.standardRoot);
-    for (const auto& kv : cfg.cameraChannels) orch.setChannelMap(kv.first, kv.second);
-    for (const auto& c : cfg.calibrations) {
-        orch.setCalibration(c.localChannel, c.cal.busId, c.cal);
-    }
-
-    // —— 4) 真 RKNN 推理 ——
-    RknnInspector inspector;
-    RknnInspectorConfig ic;
-    ic.meterModel       = cfg.meterModel;
-    ic.pointerModel     = cfg.pointerModel;
-    ic.boxOpenModel     = cfg.boxOpenModel;
-    ic.brokenGlassModel = cfg.brokenGlassModel;
-    ic.meterInput       = cfg.meterInput;
-    ic.boxInput         = cfg.boxInput;
-    ic.objThreshold     = cfg.objThreshold;
-    ic.nmsThreshold     = cfg.nmsThreshold;
-    if (!inspector.load(ic, err)) {
-        logx::warn("", "[inspect] RKNN load failed: %s\n", err.c_str());
-        return 4;
-    }
-
-    // —— 5) 每个本地通道一个采图单元；共享一个 NVR/帧池 ——
-    const int maxLocal = [&]() {
-        int m = 1;
-        for (const auto& kv : cfg.cameraChannels) m = std::max(m, kv.second);
-        for (const auto& c : cfg.calibrations) m = std::max(m, c.localChannel);
-        return m;
-    }();
-    HikConfig hik;
-    hik.nvrIp = cfg.nvrIp;
-    hik.username = cfg.nvrUsername;
-    hik.password = cfg.nvrPassword;
-    hik.captureWidth = cfg.captureWidth;
-    hik.captureHeight = cfg.captureHeight;
-    hik.dwellMs = cfg.dwellMs;
-    hik.maxRetries = cfg.maxRetries;
-    hik.clarityThreshold = cfg.clarityThreshold;
-
-    EccOffsetEstimator offsetEstimator;
-    ClarityEstimator   clarityEstimator;    // 清晰度: 真机设备侧没有, 按 Python get_img_clarity 补算
-    ReportImageEncoder imageEncoder;        // 报告配图: 整帧标注图 -> JPEG q85 -> base64
-    orch.setImageEncoder(&imageEncoder);
-    std::vector<std::unique_ptr<YyCaptureUnit>> caps;
-    std::vector<YyCaptureUnit*> capPtrs;
-    for (int ch = 1; ch <= maxLocal; ++ch) {
-        auto c = std::make_unique<YyCaptureUnit>();
-        c->configure(ps.stream);
-        c->init(rt);
-        c->attach(&devices, &control, dc.id, &cam->pool(), hik, &orch,
-                  &offsetEstimator, &clarityEstimator);
-        capPtrs.push_back(c.get());
-        caps.push_back(std::move(c));
-    }
-
-    YyInferUnit inf;
-    inf.configure(ps.detect);
-    inf.init(rt);
-    inf.attach(&cam->pool(), &inspector, &orch);
-    orch.attachInspectionUnits(capPtrs, &inf);
+    logx::info("", "[inspect] mqtt topic=%s, model platform=%s",
+               cfg.mqttTopic.c_str(), cfg.platform.c_str());
+    // 报告配图能力由入口挂上（lab 只打印，不需要）
+#ifdef IOTBOX_ASSEMBLY_WITH_ECC
+    orch.setImageEncoder(&a.reportImage);
+#endif
 
     // —— 6) L1/IPC：任务 JSON 走 YongYaoCodec；报告走 HTTP egress ——
     AuthService auth;
@@ -279,8 +174,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    for (auto& c : caps) c->start();
-    inf.start();
+    for (auto& c : a.caps) c->start();
+    a.inf->start();
     orch.start();
     layer.start();
     if (cmd.payload.json) bus.publish(cmd);
@@ -292,7 +187,7 @@ int main(int argc, char** argv) {
         if (cmd.payload.json) logx::info("", "[inspect] preloaded task=%s published\n", taskPath.c_str());
         while (!gStop.load()) std::this_thread::sleep_for(200ms);
     } else {
-        const int waitMs = std::min(290000, expected * (hik.dwellMs + 5000) + 10000);
+        const int waitMs = std::min(290000, expected * (a.hik.dwellMs + 5000) + 10000);
         logx::info("", "[inspect] task=%s presets=%d wait<=%dms...\n",
                     taskPath.c_str(), expected, waitMs);
         for (int i = 0; i < waitMs / 100; ++i) {
@@ -315,8 +210,8 @@ int main(int argc, char** argv) {
 
     layer.stop();
     orch.stop();
-    for (auto& c : caps) c->stop();
-    inf.stop();
+    for (auto& c : a.caps) c->stop();
+    a.inf->stop();
     devices.stopAll();
     return orch.reportCount() > 0 ? 0 : 6;
 }

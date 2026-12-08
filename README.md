@@ -27,6 +27,7 @@ src/              —— 各层 .cpp 实现（与 include 同构，apps 放可�
   config/         app_config.cpp
   vision/         image_codec.cpp clarity.cpp report_image.cpp ecc_offset.cpp yolo_detect.cpp rknn_model.cpp
   apps/           inspect_main.cpp replay_main.cpp lab_main.cpp config_dump.cpp offset_probe.cpp
+                  inspection_assembly.{h,cpp}（inspect/lab 共用装配）
                   person_main.cpp person_lab.cpp person_probe.cpp
 
 CMakeLists.txt    —— 静态库 iotbox / iotbox_vision / iotbox_rknn；入口 iotbox_inspect / iotbox_replay /
@@ -59,6 +60,8 @@ cmake --build build-arm -j
 ```
 
 `iotbox_lab` 与 `iotbox_inspect` 共用 `AppConfig`（`config.json` + `camera/model/calibration/standard`），区别只在单通道、只打印：
+
+装配（配置/NVR/Runtime/Orchestrator/Inspector/采图/推理单元）已抽到 `src/apps/inspection_assembly.{h,cpp}`，两个入口只剩参数解析、任务来源、报告出口三处差异；同一份 config 改行为只改装配一处。
 
 - 默认 `MockInspector`：框直接取标定 ROI、`score=0.95`，**判定必命中，只验链路不验模型**，启动会打印该提示；
 - 板端加 `--rknn` 才切 `RknnInspector`；没编 OpenCV/RKNN 时 `--rknn` 直接报错退出，不静默退回 Mock；
