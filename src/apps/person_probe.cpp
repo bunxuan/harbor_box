@@ -16,6 +16,7 @@
 //   ]
 // }
 #include "iotbox/core/json.h"
+#include "iotbox/person/person_config.h"
 #include "iotbox/person/person_inspector.h"
 
 #include <opencv2/imgcodecs.hpp>
@@ -35,12 +36,6 @@ using namespace iotbox;
 
 namespace {
 
-bool readText(const std::string& path, std::string& out, std::string& err) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) { err = "open failed: " + path; return false; }
-    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    return true;
-}
 
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
@@ -61,48 +56,17 @@ int main(int argc, char** argv) {
     }
     const std::string cfgPath = argv[1];
 
-    std::string text, err;
-    if (!readText(cfgPath, text, err)) {
+    JsonPtr root;
+    std::string err;
+    if (!loadJsonFromFile(cfgPath, root, err)) {
         std::fprintf(stderr, "[probe] %s\n", err.c_str());
         return 1;
     }
-    JsonPtr root = Json::parse(text);
-    if (!root || !root->isObject()) {
-        std::fprintf(stderr, "[probe] invalid json: %s\n", cfgPath.c_str());
-        return 1;
-    }
-
     PersonInspectorConfig ic;
-    ic.captureWidth  = static_cast<int>(root->at("capture_width").asInt(960));
-    ic.captureHeight = static_cast<int>(root->at("capture_height").asInt(540));
-
-    Json& models = (*root)["models"];
-    if (!models.isArray() || models.size() == 0) {
-        std::fprintf(stderr, "[probe] models[] 为空\n");
+    if (!parsePersonInspectorConfig(*root, ic, err)) {
+        std::fprintf(stderr, "[probe] %s\n", err.c_str());
         return 1;
     }
-    for (std::size_t i = 0; i < models.size(); ++i) {
-        Json& m = models[i];
-        PersonModelSpec s;
-        s.name = m.at("name").asString("model");
-        s.path = m.at("path").asString("");
-        s.input = static_cast<int>(m.at("input").asInt(0));
-        s.objThreshold = static_cast<float>(m.at("obj_threshold").asNumber(0.6));
-        s.nmsThreshold = static_cast<float>(m.at("nms_threshold").asNumber(0.45));
-        s.scoreThreshold = static_cast<float>(m.at("score_threshold").asNumber(0.0));
-        Json& keep = m["keep_classes"];
-        for (std::size_t k = 0; k < keep.size(); ++k)
-            s.keepClasses.push_back(static_cast<int>(keep[k].asInt(-1)));
-        Json& labels = m["labels"];
-        for (std::size_t k = 0; k < labels.size(); ++k)
-            s.labels.push_back(labels[k].asString(""));
-        if (s.path.empty()) {
-            std::fprintf(stderr, "[probe] model %s 缺 path\n", s.name.c_str());
-            return 1;
-        }
-        ic.models.push_back(std::move(s));
-    }
-
     PersonInspector inspector;
     if (!inspector.load(ic, err)) {
         std::fprintf(stderr, "[probe] load failed: %s\n", err.c_str());
@@ -220,4 +184,5 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+
 
