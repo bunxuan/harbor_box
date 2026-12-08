@@ -27,6 +27,7 @@ find_package(Threads REQUIRED)
 # 框架静态库: 除 main 外的全部实现
 add_library(iotbox STATIC
     src/core/json.cpp
+    src/core/logx.cpp
     src/core/runtime.cpp
     src/core/iotbox.cpp
     src/config/app_config.cpp

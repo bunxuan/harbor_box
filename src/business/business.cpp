@@ -1,5 +1,6 @@
 // business.cpp — L2 业务层实现：句柄打包 / 编排状态机 / 流媒体取帧 / 多线程检测 / 设备控制
 #include "iotbox/business/business.h"
+#include "iotbox/core/logx.h"
 #include "iotbox/vision/offset_estimator.h"
 #include "iotbox/data/data.h"     // StorageUnit 的 post 在编排联动里被调用, 需要其完整定义
 
@@ -191,13 +192,13 @@ void InspectionOrchestrator::beginBatch(Json& cmdJson) {
     }
 
     if (routes_.empty()) {
-        std::printf("[orchestrator] command %s has no executable preset\n", batchId_.c_str());
+        logx::warn("orchestrator", "command %s has no executable preset", batchId_.c_str());
         return;
     }
     running_ = true;
     phase_ = InspPhase::MOVING;
-    std::printf("[orchestrator] command %s: %zu channel route(s) dispatched\n",
-                batchId_.c_str(), routes_.size());
+    logx::info("orchestrator", "command %s: %zu channel route(s) dispatched",
+               batchId_.c_str(), routes_.size());
 
     for (auto& st : routes_) dispatchRoute(st.route);
 }
@@ -211,9 +212,9 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
         for (auto& s : routes_) if (&s.route == &r) { st = &s; break; }
         if (st) { st->skipped = st->route.pointTotal; st->done = true; }
         abortedCount_ += r.pointTotal;
-        std::printf("[orchestrator] route %s: no capture unit for channel %d, "
-                    "%zu point(s) counted aborted (no failure report sent)\n",
-                    r.taskId.c_str(), r.localChannel, r.pointTotal);
+        logx::warn("orchestrator", "route %s: no capture unit for channel %d, "
+                   "%zu point(s) counted aborted (no failure report sent)",
+                   r.taskId.c_str(), r.localChannel, r.pointTotal);
         return false;
     }
     Task q;
@@ -261,10 +262,10 @@ void InspectionOrchestrator::onCaptured(Task& t) {
     const std::size_t nPts = pts.size();
     if (!p.at("ok").asBool(false)) {
         // 这里的编号是设备侧 presetSn(不是 busId), 前缀写清楚免得和 judged 行混
-        std::printf("[preset %d] capture abandoned (attempts=%d clarity=%.0f) -> %zu point(s) skipped\n",
-                    static_cast<int>(p.at("presetSn").asInt()),
-                    static_cast<int>(p.at("attempts").asInt()),
-                    static_cast<double>(p.at("clarity").asNumber()), nPts);
+        logx::warn("", "[preset %d] capture abandoned (attempts=%d clarity=%.0f) -> %zu point(s) skipped",
+                   static_cast<int>(p.at("presetSn").asInt()),
+                   static_cast<int>(p.at("attempts").asInt()),
+                   static_cast<double>(p.at("clarity").asNumber()), nPts);
         st->skipped += nPts;
         markDone(routeId);
         return;
@@ -328,7 +329,7 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         auto it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(bus));
         if (it == calibrations_.end()) it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(sn));
         if (it == calibrations_.end()) {
-            std::printf("[preset %d/bus %d] recognized but no calibration -> skipped\n", sn, bus);
+            logx::warn("", "[preset %d/bus %d] recognized but no calibration -> skipped", sn, bus);
             ++st->skipped;
             continue;
         }
@@ -372,9 +373,9 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
         ev.egressToken = reportToken_;
         if (bus_) bus_->publish(ev);
-        std::printf("[preset %d/bus %d] judged: %s -> reported (%zu/%zu) img=%zuB\n",
-                    sn, bus, r.alarmType.c_str(),
-                    st->judged, st->route.pointTotal, imgB64.size());
+        logx::info("", "[preset %d/bus %d] judged: %s -> reported (%zu/%zu) img=%zuB",
+                   sn, bus, r.alarmType.c_str(),
+                   st->judged, st->route.pointTotal, imgB64.size());
     }
 
     releaseFrame();                                    // 该预置位所有业务点判完, 帧归池
@@ -387,12 +388,12 @@ void InspectionOrchestrator::markDone(const std::string& routeId) {
     if (!st || st->done) return;
     if (st->judged + st->skipped < st->route.pointTotal) return;
     st->done = true;
-    std::printf("[orchestrator] route %s done: judged %zu, skipped %zu, total %zu\n",
-                routeId.c_str(), st->judged, st->skipped, st->route.pointTotal);
+    logx::info("orchestrator", "route %s done: judged %zu, skipped %zu, total %zu",
+               routeId.c_str(), st->judged, st->skipped, st->route.pointTotal);
     for (const auto& s : routes_) if (!s.done) return;   // 还有通道没跑完
     running_ = false;
     phase_ = InspPhase::DONE;
-    std::printf("[orchestrator] command %s finished\n", batchId_.c_str());
+    logx::info("orchestrator", "command %s finished", batchId_.c_str());
 }
 
 void InspectionOrchestrator::abortRoutes() {
@@ -437,14 +438,14 @@ bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0).count();
         if (ok) {
-            std::printf("[capture] preset %d: ok clarity=%.0f attempts=%d dx=%.2f dy=%.2f (%lldms)\n",
-                        presetSn, static_cast<double>(meta.clarity),
-                        static_cast<int>(meta.attempts),
-                        static_cast<double>(meta.dx), static_cast<double>(meta.dy),
-                        static_cast<long long>(ms));
+            logx::info("capture", "preset %d: ok clarity=%.0f attempts=%d dx=%.2f dy=%.2f (%lldms)",
+                       presetSn, static_cast<double>(meta.clarity),
+                       static_cast<int>(meta.attempts),
+                       static_cast<double>(meta.dx), static_cast<double>(meta.dy),
+                       static_cast<long long>(ms));
         } else {
-            std::printf("[capture] preset %d: FAILED (no frame) after %d attempt(s) (%lldms)\n",
-                        presetSn, static_cast<int>(meta.attempts), static_cast<long long>(ms));
+            logx::warn("capture", "preset %d: FAILED (no frame) after %d attempt(s) (%lldms)",
+                       presetSn, static_cast<int>(meta.attempts), static_cast<long long>(ms));
         }
     };
     if (!cam_ || !ctl_) { logResult(false); return false; }
@@ -486,9 +487,9 @@ bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
             out = fh;
             ++captured_;
             if (meta.clarity < cfg_.clarityThreshold)
-                std::printf("[capture] preset %d last attempt clarity %.0f < %.0f, use anyway (same as python)\n",
-                            presetSn, static_cast<double>(meta.clarity),
-                            static_cast<double>(cfg_.clarityThreshold));
+                logx::warn("capture", "preset %d last attempt clarity %.0f < %.0f, use anyway (same as python)",
+                           presetSn, static_cast<double>(meta.clarity),
+                           static_cast<double>(cfg_.clarityThreshold));
             logResult(true);
             return true;
         }
@@ -519,8 +520,8 @@ void YyCaptureUnit::attach(DeviceManager* devices, IDeviceControlService* ctl, D
     pool_ = pool;
     IPresetCamera* cam = nullptr;
     if (devices) cam = dynamic_cast<IPresetCamera*>(devices->find(cameraId));
-    if (!cam) std::printf("[capture] device %llu has no preset camera capability\n",
-                          static_cast<unsigned long long>(cameraId));
+    if (!cam) logx::warn("capture", "device %llu has no preset camera capability",
+                         static_cast<unsigned long long>(cameraId));
     capturer_.attach(cam, ctl, cameraId, pool, cfg, offset, clarity);
 }
 
@@ -602,8 +603,8 @@ void YyCaptureUnit::doRun(Json& p) {
         const std::size_t nPts = static_cast<std::size_t>(g["points"].size());
 
         // 进度行: 采图是整条流程最慢的一段(秒级), 没有这行就只能等 route 收口才知道卡在哪
-        std::printf("[capture] (%zu/%zu) preset %d: %zu point(s) %s, goto/snapshot...\n",
-                    i + 1, presets.size(), sn, nPts, pointsSpan(g["points"]).c_str());
+        logx::info("capture", "(%zu/%zu) preset %d: %zu point(s) %s, goto/snapshot...",
+                   i + 1, presets.size(), sn, nPts, pointsSpan(g["points"]).c_str());
         served += nPts;
 
         FrameHandle fh;
@@ -612,8 +613,8 @@ void YyCaptureUnit::doRun(Json& p) {
         if (ok) ++captured_;
         emitCaptured(orch_, pool_, routeId, ch, sn, g["points"], ok, meta, fh);
     }
-    std::printf("[capture] route %s: %zu preset(s) -> service %zu point(s)\n",
-                routeId.c_str(), i, served);
+    logx::info("capture", "route %s: %zu preset(s) -> service %zu point(s)",
+               routeId.c_str(), i, served);
 
     // 跑完/中止都回 1 号预置位(由本单元执行, 不占编排者线程)
     capturer_.goHome(ch);
