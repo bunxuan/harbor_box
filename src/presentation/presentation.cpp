@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
 
 namespace iotbox {
 
@@ -221,12 +223,31 @@ void PresentationLayer::injectInbound(ProtocolId p, ConnId c, const std::string&
 int PresentationLayer::report(const Message& m) {
     // 任务级上报目标优先: 永耀报告必须 POST 到命令里的 alarm_upload, 不能当 MQTT 消息发出去。
     if (!m.egressUrl.empty()) {
-        if (!http_) return -3;                                  // 未配 HTTP 出站 -> 明确失败, 不静默
+        if (!http_) {
+            std::fprintf(stderr, "[egress] POST %s skipped: no http client configured\n",
+                         m.egressUrl.c_str());
+            return -3;                                  // 未配 HTTP 出站 -> 明确失败, 不静默
+        }
         std::string body;
         if (m.payload.json) body = m.payload.json->dump();      // 已编码好的 snake_case JSON
         else body.assign(reinterpret_cast<const char*>(m.payload.bytes.data()), m.payload.bytes.size());
         const std::string token = m.egressToken.empty() ? reportToken_ : m.egressToken;
-        return http_->post(m.egressUrl, token, body);
+        const auto t0 = std::chrono::steady_clock::now();
+        const int code = http_->post(m.egressUrl, token, body);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        const std::string size = (body.size() >= 1024)
+            ? std::to_string(body.size() / 1024) + "KB"
+            : std::to_string(body.size()) + "B";
+        // 每条上报一行结果: 报告数只代表"发出次数", 这一行才代表平台是否收下
+        if (code >= 200 && code < 300) {
+            std::printf("[egress] POST %s -> %d (%s, %lldms)\n",
+                        m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
+        } else {
+            std::printf("[egress] POST %s FAILED code=%d (%s, %lldms)\n",
+                        m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
+        }
+        return code;
     }
     // 无 URL: 按来源协议端点发送(通用告警/心跳)
     IEndpoint* ep = endpoints_.byProtocol(m.origin);
@@ -270,7 +291,12 @@ void PresentationLayer::stop() {
 void PresentationLayer::enqueueEgress(const Message& m) {
     {
         std::lock_guard<std::mutex> g(egressMtx_);
-        if (egressQ_.size() >= EGRESS_CAP) egressQ_.pop_front();   // 满则丢最旧(有界, 防失控增长)
+        if (egressQ_.size() >= EGRESS_CAP) {
+            egressQ_.pop_front();                                  // 满则丢最旧(有界, 防失控增长)
+            const std::size_t dropped = ++egressDropped_;
+            std::printf("[egress] mailbox full (%zu), dropping oldest report (total dropped %zu)\n",
+                        EGRESS_CAP, dropped);
+        }
         egressQ_.push_back(m);                                      // 拷一份入队, 所有权交给消费者
     }
     egressCv_.notify_one();                                          // 唤醒 egress 线程

@@ -329,6 +329,7 @@ public:
     // 观测: 被前置丢弃的消息分类计数
     std::size_t retainedDropped()   const { return retainedDropped_; }
     std::size_t unauthorizedDropped() const { return unauthorizedDropped_; }
+    std::size_t egressDropped()     const { return egressDropped_; }   // 上报邮箱满丢最旧计数
 private:
     void wireEndpoint(const std::shared_ptr<IEndpoint>& e);   // 把端点收包接到本层解析流水线
     void egressLoop();                                         // egress 线程体: 弹邮箱 -> report
@@ -350,6 +351,7 @@ private:
     std::condition_variable egressCv_;
     std::deque<Message>     egressQ_;
     std::atomic<bool>       egressOn_{false};
+    std::atomic<std::size_t> egressDropped_{0};   // 邮箱满丢弃(最旧)总计, 供观测
     std::thread             egressTh_;   // 专用上报线程(T-Egress)
 };
 

@@ -211,8 +211,9 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
         for (auto& s : routes_) if (&s.route == &r) { st = &s; break; }
         if (st) { st->skipped = st->route.pointTotal; st->done = true; }
         abortedCount_ += r.pointTotal;
-        std::printf("[orchestrator] route %s: no capture unit for channel %d\n",
-                    r.taskId.c_str(), r.localChannel);
+        std::printf("[orchestrator] route %s: no capture unit for channel %d, "
+                    "%zu point(s) counted aborted (no failure report sent)\n",
+                    r.taskId.c_str(), r.localChannel, r.pointTotal);
         return false;
     }
     Task q;
@@ -259,7 +260,8 @@ void InspectionOrchestrator::onCaptured(Task& t) {
     Json& pts = p["points"];
     const std::size_t nPts = pts.size();
     if (!p.at("ok").asBool(false)) {
-        std::printf("[p%d] capture abandoned (attempts=%d clarity=%.0f) -> %zu point(s) skipped\n",
+        // 这里的编号是设备侧 presetSn(不是 busId), 前缀写清楚免得和 judged 行混
+        std::printf("[preset %d] capture abandoned (attempts=%d clarity=%.0f) -> %zu point(s) skipped\n",
                     static_cast<int>(p.at("presetSn").asInt()),
                     static_cast<int>(p.at("attempts").asInt()),
                     static_cast<double>(p.at("clarity").asNumber()), nPts);
@@ -326,7 +328,7 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         auto it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(bus));
         if (it == calibrations_.end()) it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(sn));
         if (it == calibrations_.end()) {
-            std::printf("[p%d] recognized but no calibration -> skipped\n", bus);
+            std::printf("[preset %d/bus %d] recognized but no calibration -> skipped\n", sn, bus);
             ++st->skipped;
             continue;
         }
@@ -370,7 +372,8 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
         ev.egressToken = reportToken_;
         if (bus_) bus_->publish(ev);
-        std::printf("[p%d] judged: %s -> reported (%zu/%zu) img=%zuB\n", bus, r.alarmType.c_str(),
+        std::printf("[preset %d/bus %d] judged: %s -> reported (%zu/%zu) img=%zuB\n",
+                    sn, bus, r.alarmType.c_str(),
                     st->judged, st->route.pointTotal, imgB64.size());
     }
 
@@ -521,13 +524,36 @@ void YyCaptureUnit::doRun(Json& p) {
         Json& g = presets[i];
         const int sn = static_cast<int>(g.at("presetSn").asInt());
         const std::string standardImg = g.at("standardImg").asString("");
+        const std::size_t nPts = static_cast<std::size_t>(g.at("points").size());
+        int busLo = 0, busHi = 0;
+        if (nPts) {
+            busLo = static_cast<int>(g["points"][0].at("busId").asInt(0));
+            busHi = static_cast<int>(g["points"][nPts - 1].at("busId").asInt(0));
+        }
         ++ptsGroups;
-        nPoints += static_cast<std::size_t>(g.at("points").size());
+        nPoints += nPts;
+
+        // 进度行: 采图是整条流程最慢的一段(秒级), 没有这行就只能等 route 收口才知道卡在哪
+        std::printf("[capture] (%zu/%zu) preset %d: %zu point(s) bus %d..%d, goto/snapshot...\n",
+                    i + 1, presets.size(), sn, nPts, busLo, busHi);
+        const auto t0 = std::chrono::steady_clock::now();
 
         FrameHandle fh;
         YyCaptureMeta meta;
         const bool ok = capturer_.capturePreset(ch, sn, fh, meta, standardImg);
         if (ok) ++captured_;
+
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        if (ok) {
+            std::printf("[capture] preset %d: ok clarity=%.0f attempts=%d dx=%.2f dy=%.2f (%lldms)\n",
+                        sn, static_cast<double>(meta.clarity), static_cast<int>(meta.attempts),
+                        static_cast<double>(meta.dx), static_cast<double>(meta.dy),
+                        static_cast<long long>(ms));
+        } else {
+            std::printf("[capture] preset %d: FAILED (no frame) after %d attempt(s) (%lldms)\n",
+                        sn, static_cast<int>(meta.attempts), static_cast<long long>(ms));
+        }
 
         Task ev;
         ev.type = MsgType::EVENT;
