@@ -144,6 +144,9 @@ private:
         bool        done    = false;
     };
 
+    // 按 presetSn 取回本单元自己的点表: 事件里不再透传 points, 判定侧从这里取。
+    static const ChannelPreset* findPreset(const ChannelRoute& route, int presetSn);
+
     std::vector<RouteContext>  routes_;     // 当前一批(一条命令可含多通道)
     std::string                batchId_;    // 当前任务号
     std::uint32_t              epoch_ = 0;  // 任务代数: 采图单元据此丢弃队列里的旧 Route

@@ -245,6 +245,12 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
     return true;
 }
 
+const InspectionOrchestrator::ChannelPreset*
+InspectionOrchestrator::findPreset(const ChannelRoute& route, int presetSn) {
+    for (const auto& g : route.presets) if (g.presetSn == presetSn) return &g;
+    return nullptr;
+}
+
 void InspectionOrchestrator::onCaptured(Task& t) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
     Json& p = *t.payload.json;
@@ -257,14 +263,20 @@ void InspectionOrchestrator::onCaptured(Task& t) {
         return;
     }
 
+    const int sn = static_cast<int>(p.at("presetSn").asInt());
+    const ChannelPreset* grp = findPreset(st->route, sn);
+    if (!grp) {                                        // 不该发生: 路线正是按同一份 presets 建的
+        logx::warn("", "[preset %d] captured group missing in route -> frame released", sn);
+        if (fh && framePool_) framePool_->release(fh);
+        return;
+    }
+    const std::size_t nPts = grp->points.size();
+
     // —— 采图失败(3 次仍糊/抓图错): 该物理位下的所有点一起跳过; 采图单元继续下一个 ——
-    Json& pts = p["points"];
-    const std::size_t nPts = pts.size();
     if (!p.at("ok").asBool(false)) {
         // 这里的编号是设备侧 presetSn(不是 busId), 前缀写清楚免得和 judged 行混
         logx::warn("", "[preset %d] capture abandoned (attempts=%d clarity=%.0f) -> %zu point(s) skipped",
-                   static_cast<int>(p.at("presetSn").asInt()),
-                   static_cast<int>(p.at("attempts").asInt()),
+                   sn, static_cast<int>(p.at("attempts").asInt()),
                    static_cast<double>(p.at("clarity").asNumber()), nPts);
         st->skipped += nPts;
         markDone(routeId);
@@ -277,11 +289,11 @@ void InspectionOrchestrator::onCaptured(Task& t) {
     q.payload.topic = "cmd/yy-infer";
     Json ip = Json::object();
     ip["routeId"]  = Json(routeId);
-    ip["presetSn"] = Json(static_cast<std::int64_t>(p.at("presetSn").asInt()));
+    ip["presetSn"] = Json(static_cast<std::int64_t>(sn));
     ip["channel"]  = Json(static_cast<std::int64_t>(p.at("channel").asInt(st->route.localChannel)));
     ip["dx"]       = Json(static_cast<double>(p.at("dx").asNumber()));
     ip["dy"]       = Json(static_cast<double>(p.at("dy").asNumber()));
-    ip["points"]   = pts;                       // 原样转交, 推理完由编排者逐点判定
+    // 不带 points: 点表由编排者自己保管(ChannelRoute.presets), 事件只负责"哪张图、偏多少"。
     q.payload.json = makeJson(std::move(ip));
     packHandle(q, fh);
     inferUnit_->post(q);
@@ -302,6 +314,14 @@ void InspectionOrchestrator::onRecognized(Task& t) {
     const int ch = static_cast<int>(p.at("channel").asInt(st->route.localChannel));
     const double dx = p.at("dx").asNumber(), dy = p.at("dy").asNumber();
 
+    // 点表不再随事件传: 从本路线自己的 presets 里按 presetSn 取回(与采图时同一份数据)。
+    const ChannelPreset* grp = findPreset(st->route, sn);
+    if (!grp) {                                            // 不该发生: 路线与 presets 同源
+        logx::warn("", "[preset %d] recognized group missing in route -> frame released", sn);
+        releaseFrame();
+        return;
+    }
+
     // 识别只跑了一次(整个物理预置位), 这里解析一次, 供该位下所有业务点复用。
     std::vector<YyRecognition> recs;
     Json& arr = p["recs"];
@@ -318,13 +338,13 @@ void InspectionOrchestrator::onRecognized(Task& t) {
     }
 
     // —— 逐业务点判定 + 上报: 同一帧/同一 ECC 偏移, 各自查自己的标定框 ——
-    Json& pts = p["points"];
+    const std::vector<ChannelPoint>& pts = grp->points;
     // 配图缓存: 未命中的点共用同一张"无框整帧", 只编一次 JPEG(命中点各自画框)
     std::string plainB64;
     bool plainDone = false;
     for (std::size_t k = 0; k < pts.size(); ++k) {
-        const int bus = static_cast<int>(pts[k].at("busId").asInt(sn));
-        const std::string name = pts[k].at("name").asString("预置位" + std::to_string(bus));
+        const int bus = pts[k].busId;
+        const std::string name = pts[k].name;   // beginBatch 已兜底成 "预置位<bus>"
 
         auto it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(bus));
         if (it == calibrations_.end()) it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(sn));
@@ -565,9 +585,10 @@ static std::string pointsSpan(Json& points) {
 }
 
 // 一帧的移交只有一次机会: 句柄随 evt/yy-captured 转交编排者, 队列满则当场归池。
+//   不带 points: 点表留在编排者自己的 ChannelRoute 里, 这条事件只描述"哪个位、拍成没、偏多少"。
 static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
                          const std::string& routeId, int ch, int sn,
-                         Json& points, const CaptureOutcome& out) {
+                         const CaptureOutcome& out) {
     Task ev;
     ev.type = MsgType::EVENT;
     ev.payload.topic = "evt/yy-captured";
@@ -580,7 +601,6 @@ static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
     r["attempts"] = Json(static_cast<std::int64_t>(out.meta.attempts));
     r["dx"]       = Json(static_cast<double>(out.meta.dx));
     r["dy"]       = Json(static_cast<double>(out.meta.dy));
-    r["points"]   = points;              // 原样转交: 编排者据此逐点判定+上报
     ev.payload.json = makeJson(std::move(r));
     if (out.ok) packHandle(ev, out.frame);
     const int posted = orch ? orch->post(ev) : -1;
@@ -610,7 +630,7 @@ void YyCaptureUnit::doRun(Json& p) {
 
         const auto out = capturer_.capturePreset(ch, sn, g.at("standardImg").asString(""));
         if (out.ok) ++captured_;
-        emitCaptured(orch_, pool_, routeId, ch, sn, g["points"], out);
+        emitCaptured(orch_, pool_, routeId, ch, sn, out);
     }
     logx::info("capture", "route %s: %zu preset(s) -> service %zu point(s)",
                routeId.c_str(), i, served);
@@ -664,7 +684,7 @@ void YyInferUnit::handleNow(Task& t) {
     r["channel"]  = Json(static_cast<std::int64_t>(ch));
     r["dx"]       = Json(static_cast<double>(dx));
     r["dy"]       = Json(static_cast<double>(dy));
-    r["points"]   = p["points"];              // 该物理位下的全部业务点, 原样回传
+    // 不带 points: 编排者按 presetSn 从自己的路线里取点表, 这里只回"识别出了什么"。
     Json arr = Json::array();
     for (const auto& rec : recs) {
         Json o = Json::object();
