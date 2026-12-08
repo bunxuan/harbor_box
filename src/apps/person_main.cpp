@@ -8,8 +8,8 @@
 //   --dry-run     上报用 RecordingHttpClient，不真 POST
 #include "iotbox/core/json.h"
 #include "iotbox/core/runtime.h"
-#include "iotbox/person/person_config.h"
-#include "iotbox/person/person_orchestrator.h"
+#include "iotbox/business/person/person_config.h"
+#include "iotbox/business/person/person_orchestrator.h"
 #include "iotbox/presentation/presentation.h"
 
 #include <atomic>

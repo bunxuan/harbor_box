@@ -15,7 +15,7 @@
 #define IOTBOX_PERSON_ORCHESTRATOR_H
 
 #include "iotbox/core/runtime.h"
-#include "iotbox/person/person_inspector.h"
+#include "iotbox/business/person/person_inspector.h"
 
 #include <atomic>
 #include <cstddef>

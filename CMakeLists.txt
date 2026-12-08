@@ -36,6 +36,10 @@ add_library(iotbox STATIC
     src/presentation/yongyao_codec.cpp
     src/business/inspection_judge.cpp
     src/business/business.cpp
+    src/business/inspection/inspection_orchestrator.cpp
+    src/business/inspection/inspection_route.cpp
+    src/business/inspection/inspection_events.cpp
+    src/business/inspection/inspection_units.cpp
 )
 target_include_directories(iotbox PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(iotbox PUBLIC Threads::Threads)
@@ -116,9 +120,9 @@ if(UNIX AND IOTBOX_WITH_RKNN)
         add_library(iotbox_rknn STATIC
             src/business/inspection/rknn_inspector.cpp
             src/vision/rknn_model.cpp
-            src/person/person_inspector.cpp
-            src/person/person_config.cpp
-            src/person/person_orchestrator.cpp
+            src/business/person/person_inspector.cpp
+            src/business/person/person_config.cpp
+            src/business/person/person_orchestrator.cpp
         )
         target_include_directories(iotbox_rknn PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include

@@ -1,4 +1,4 @@
-#include "iotbox/person/person_config.h"
+#include "iotbox/business/person/person_config.h"
 
 #include <cstdio>
 #include <fstream>

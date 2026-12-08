@@ -6,7 +6,7 @@
 #define IOTBOX_PERSON_CONFIG_H
 
 #include "iotbox/core/json.h"
-#include "iotbox/person/person_inspector.h"
+#include "iotbox/business/person/person_inspector.h"
 
 #include <string>
 

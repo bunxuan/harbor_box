@@ -1,4 +1,4 @@
-#include "iotbox/person/person_inspector.h"
+#include "iotbox/business/person/person_inspector.h"
 #include "iotbox/core/logx.h"
 
 #include "iotbox/vision/rknn_model.h"

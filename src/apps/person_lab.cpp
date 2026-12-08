@@ -6,8 +6,8 @@
 // 用法: iotbox_person_lab <person_lab.json> [--channel N] [--frames N]
 #include "iotbox/core/json.h"
 #include "iotbox/driver/driver.h"
-#include "iotbox/person/person_config.h"
-#include "iotbox/person/person_inspector.h"
+#include "iotbox/business/person/person_config.h"
+#include "iotbox/business/person/person_inspector.h"
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
