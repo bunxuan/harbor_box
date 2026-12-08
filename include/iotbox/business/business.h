@@ -191,6 +191,14 @@ public:
                         const std::string& text, std::string& outBase64) = 0;
 };
 
+// 一次抓拍的完整结果: 替代"FrameHandle& out + YyCaptureMeta& meta"两个出参,
+//   调用点只接一个返回值; ok 时 frame 的 refs=1, 由调用方移交或 release。
+struct CaptureOutcome {
+    bool          ok = false;
+    FrameHandle   frame;                    // 成功帧(ok=false 时为默认空句柄)
+    YyCaptureMeta meta;                     // clarity / attempts / dx / dy
+};
+
 // ————————————————————————————————————————————————
 //  预置位抓拍时序(设备能力之上, 不持有相机实现)
 //  goto 经 DeviceControlService 串行下发, snapshot 走 IPresetCamera;
@@ -204,8 +212,8 @@ public:
                 FrameBlockPool* pool, const HikConfig& cfg,
                 IOffsetEstimator* offset = nullptr,
                 IClarityEstimator* clarity = nullptr);
-    bool capturePreset(int channel, int presetSn, FrameHandle& out, YyCaptureMeta& meta,
-                       const std::string& standardImagePath = std::string());
+    CaptureOutcome capturePreset(int channel, int presetSn,
+                                 const std::string& standardImagePath = std::string());
     bool goHome(int channel);
     std::size_t capturedCount() const { return captured_; }
 private:

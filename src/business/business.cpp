@@ -428,75 +428,76 @@ void PresetCapturer::attach(IPresetCamera* cam, IDeviceControlService* ctl, Devi
     clarity_ = clarity;
 }
 
-bool PresetCapturer::capturePreset(int channel, int presetSn, FrameHandle& out,
-                                   YyCaptureMeta& meta,
-                                   const std::string& standardImagePath) {
+CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
+                                             const std::string& standardImagePath) {
     // 结果行(耗时/清晰度/尝试次数/偏移)在采图内部收口: 每次重拍的代价只有这里清楚;
     //   调用方 doRun 只保留"路线级"进度行, 主干不再为日志留临时变量。
+    CaptureOutcome oc;
     const auto t0 = std::chrono::steady_clock::now();
     auto logResult = [&](bool ok) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0).count();
         if (ok) {
             logx::info("capture", "preset %d: ok clarity=%.0f attempts=%d dx=%.2f dy=%.2f (%lldms)",
-                       presetSn, static_cast<double>(meta.clarity),
-                       static_cast<int>(meta.attempts),
-                       static_cast<double>(meta.dx), static_cast<double>(meta.dy),
+                       presetSn, static_cast<double>(oc.meta.clarity),
+                       static_cast<int>(oc.meta.attempts),
+                       static_cast<double>(oc.meta.dx), static_cast<double>(oc.meta.dy),
                        static_cast<long long>(ms));
         } else {
             logx::warn("capture", "preset %d: FAILED (no frame) after %d attempt(s) (%lldms)",
-                       presetSn, static_cast<int>(meta.attempts), static_cast<long long>(ms));
+                       presetSn, static_cast<int>(oc.meta.attempts), static_cast<long long>(ms));
         }
     };
-    if (!cam_ || !ctl_) { logResult(false); return false; }
+    if (!cam_ || !ctl_) { logResult(false); return oc; }
     Json a = Json::object();
     a["action"] = Json("gotoPreset");
     a["channel"] = Json(static_cast<std::int64_t>(channel));
     a["presetSn"] = Json(static_cast<std::int64_t>(presetSn));
     if (ctl_->control(cameraId_, "gotoPreset", makeJson(std::move(a))) != 0) {
         logResult(false);
-        return false;
+        return oc;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.dwellMs));
 
     for (int attempt = 1; attempt <= cfg_.maxRetries; ++attempt) {
-        meta.attempts = attempt;
+        oc.meta.attempts = attempt;
         FrameHandle fh;
-        if (!cam_->snapshot(channel, cfg_.captureWidth, cfg_.captureHeight, meta, fh)) {
+        if (!cam_->snapshot(channel, cfg_.captureWidth, cfg_.captureHeight, oc.meta, fh)) {
             continue;
         }
         // 清晰度: 真机设备侧拿不到, 由 vision 层按 Python get_img_clarity 口径补算
         //   (灰度 -> 四边各去 20% -> Laplacian(CV_64F).var())，门限仍是 cfg.clarityThreshold。
         if (clarity_ && pool_ && cfg_.clarityThreshold > 0.f) {
-            float score = meta.clarity;
-            if (clarity_->estimate(fh, *pool_, score)) meta.clarity = score;
+            float score = oc.meta.clarity;
+            if (clarity_->estimate(fh, *pool_, score)) oc.meta.clarity = score;
         }
         // 同 Python: 第 maxRetries 次仍糊也照用（不丢点），只在中间轮次重拍。
-        if (meta.clarity >= cfg_.clarityThreshold || attempt == cfg_.maxRetries) {
+        if (oc.meta.clarity >= cfg_.clarityThreshold || attempt == cfg_.maxRetries) {
             // 标准图 ECC 偏移：抓到清晰帧后算一次，写回 meta 供 judge 扣减。
             if (offset_ && !standardImagePath.empty()) {
                 float dx = 0.f, dy = 0.f;
                 if (offset_->estimate(fh, *pool_, standardImagePath, dx, dy)) {
-                    meta.dx = dx;
-                    meta.dy = dy;
+                    oc.meta.dx = dx;
+                    oc.meta.dy = dy;
                 } else {
-                    meta.dx = 0.f;      // 偏移失败不阻断采图，退化为零偏移
-                    meta.dy = 0.f;
+                    oc.meta.dx = 0.f;      // 偏移失败不阻断采图，退化为零偏移
+                    oc.meta.dy = 0.f;
                 }
             }
-            out = fh;
+            oc.frame = fh;
+            oc.ok = true;
             ++captured_;
-            if (meta.clarity < cfg_.clarityThreshold)
+            if (oc.meta.clarity < cfg_.clarityThreshold)
                 logx::warn("capture", "preset %d last attempt clarity %.0f < %.0f, use anyway (same as python)",
-                           presetSn, static_cast<double>(meta.clarity),
+                           presetSn, static_cast<double>(oc.meta.clarity),
                            static_cast<double>(cfg_.clarityThreshold));
             logResult(true);
-            return true;
+            return oc;
         }
         if (pool_) pool_->release(fh);                            // 模糊帧归池, 再拍
     }
     logResult(false);
-    return false;
+    return oc;
 }
 
 bool PresetCapturer::goHome(int channel) {
@@ -566,7 +567,7 @@ static std::string pointsSpan(Json& points) {
 // 一帧的移交只有一次机会: 句柄随 evt/yy-captured 转交编排者, 队列满则当场归池。
 static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
                          const std::string& routeId, int ch, int sn,
-                         Json& points, bool ok, const YyCaptureMeta& meta, FrameHandle fh) {
+                         Json& points, const CaptureOutcome& out) {
     Task ev;
     ev.type = MsgType::EVENT;
     ev.payload.topic = "evt/yy-captured";
@@ -574,16 +575,16 @@ static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
     r["routeId"]  = Json(routeId);
     r["presetSn"] = Json(static_cast<std::int64_t>(sn));
     r["channel"]  = Json(static_cast<std::int64_t>(ch));
-    r["ok"]       = Json(ok);
-    r["clarity"]  = Json(static_cast<double>(meta.clarity));
-    r["attempts"] = Json(static_cast<std::int64_t>(meta.attempts));
-    r["dx"]       = Json(static_cast<double>(meta.dx));
-    r["dy"]       = Json(static_cast<double>(meta.dy));
+    r["ok"]       = Json(out.ok);
+    r["clarity"]  = Json(static_cast<double>(out.meta.clarity));
+    r["attempts"] = Json(static_cast<std::int64_t>(out.meta.attempts));
+    r["dx"]       = Json(static_cast<double>(out.meta.dx));
+    r["dy"]       = Json(static_cast<double>(out.meta.dy));
     r["points"]   = points;              // 原样转交: 编排者据此逐点判定+上报
     ev.payload.json = makeJson(std::move(r));
-    if (ok) packHandle(ev, fh);
+    if (out.ok) packHandle(ev, out.frame);
     const int posted = orch ? orch->post(ev) : -1;
-    if (posted != 0 && ok && pool) pool->release(fh);   // 队列满/无编排者: 归还句柄
+    if (posted != 0 && out.ok && pool) pool->release(out.frame);   // 队列满/无编排者: 归还句柄
 }
 
 void YyCaptureUnit::doRun(Json& p) {
@@ -607,11 +608,9 @@ void YyCaptureUnit::doRun(Json& p) {
                    i + 1, presets.size(), sn, nPts, pointsSpan(g["points"]).c_str());
         served += nPts;
 
-        FrameHandle fh;
-        YyCaptureMeta meta;
-        const bool ok = capturer_.capturePreset(ch, sn, fh, meta, g.at("standardImg").asString(""));
-        if (ok) ++captured_;
-        emitCaptured(orch_, pool_, routeId, ch, sn, g["points"], ok, meta, fh);
+        const auto out = capturer_.capturePreset(ch, sn, g.at("standardImg").asString(""));
+        if (out.ok) ++captured_;
+        emitCaptured(orch_, pool_, routeId, ch, sn, g["points"], out);
     }
     logx::info("capture", "route %s: %zu preset(s) -> service %zu point(s)",
                routeId.c_str(), i, served);

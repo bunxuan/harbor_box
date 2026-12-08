@@ -242,23 +242,25 @@ int main() {
         raw->injectBlurryOnce(1, 3, 90.f);
         for (int i = 0; i < 3; ++i) raw->injectBlurryOnce(1, 4, 60.f);
 
-        FrameHandle h; YyCaptureMeta meta;
-        check(cap.capturePreset(1, 2, h, meta) && meta.attempts == 1 && meta.clarity == 200.f,
+        const auto o1 = cap.capturePreset(1, 2);
+        check(o1.ok && o1.meta.attempts == 1 && o1.meta.clarity == 200.f,
               "T5.1 normal preset passed in 1 attempt");
-        check(raw->pool().refsOf(h) == 1, "T5.2 frame handle refs=1");
-        raw->pool().release(h);
-        check(raw->pool().refsOf(h) == 0, "T5.3 released, refcount zero, back to pool");
-        FrameHandle h3;
-        check(cap.capturePreset(1, 3, h3, meta) && meta.attempts == 2 && meta.clarity == 200.f,
+        check(raw->pool().refsOf(o1.frame) == 1, "T5.2 frame handle refs=1");
+        raw->pool().release(o1.frame);
+        check(raw->pool().refsOf(o1.frame) == 0, "T5.3 released, refcount zero, back to pool");
+        const auto o2 = cap.capturePreset(1, 3);
+        check(o2.ok && o2.meta.attempts == 2 && o2.meta.clarity == 200.f,
               "T5.4 blurry retry: 2nd attempt ok");
-        raw->pool().release(h3);
+        raw->pool().release(o2.frame);
         // Python 口径: 第 3 次仍糊也照用(不丢点), 只在中间轮次重拍
-        check(cap.capturePreset(1, 4, h, meta) && meta.attempts == 3 && meta.clarity < 120.f,
+        const auto o3 = cap.capturePreset(1, 4);
+        check(o3.ok && o3.meta.attempts == 3 && o3.meta.clarity < 120.f,
               "T5.5 persistently blurry: 3rd attempt used anyway (python parity)");
-        raw->pool().release(h);
-        check(cap.capturePreset(1, 5, h, meta) && h.epoch > h3.epoch,
+        raw->pool().release(o3.frame);
+        const auto o4 = cap.capturePreset(1, 5);
+        check(o4.ok && o4.frame.epoch > o2.frame.epoch,
               "T5.6 slot reuse epoch increments (anti-ABA)");
-        raw->pool().release(h);
+        raw->pool().release(o4.frame);
         check(cap.goHome(1), "T5.7 go home preset 1");
 
         // —— T5.8 真机 ISAPI 拼 URL / JPEG 落槽（假 HTTP，不碰真实 NVR） ——
