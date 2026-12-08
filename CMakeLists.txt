@@ -40,6 +40,19 @@ add_library(iotbox STATIC
 target_include_directories(iotbox PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(iotbox PUBLIC Threads::Threads)
 
+# —— 可选: MQTT 真客户端（libmosquitto；Windows 无此库，默认 OFF，保持空壳端点）——
+option(IOTBOX_WITH_MQTT "Build MQTT client (libmosquitto)" OFF)
+if(IOTBOX_WITH_MQTT)
+    find_path(MOSQUITTO_INCLUDE_DIR mosquitto.h)
+    find_library(MOSQUITTO_LIBRARY NAMES mosquitto)
+    if(NOT MOSQUITTO_INCLUDE_DIR OR NOT MOSQUITTO_LIBRARY)
+        message(FATAL_ERROR "IOTBOX_WITH_MQTT=ON 但找不到 libmosquitto（apt install libmosquitto-dev）")
+    endif()
+    target_include_directories(iotbox PRIVATE ${MOSQUITTO_INCLUDE_DIR})
+    target_link_libraries(iotbox PUBLIC ${MOSQUITTO_LIBRARY})
+    target_compile_definitions(iotbox PRIVATE IOTBOX_WITH_MQTT=1)
+endif()
+
 # 实验室单通道真机入口(192.168.31.99 NVR / D1)
 add_executable(iotbox_lab src/apps/lab_main.cpp)
 target_link_libraries(iotbox_lab PRIVATE iotbox)

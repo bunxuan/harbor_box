@@ -1,10 +1,16 @@
 // presentation.cpp — L1 表示层实现：codec 攒包解析 / 端点管理 / 会话清理 / 鉴权 / 混合分派总线 / 门面
 #include "iotbox/presentation/presentation.h"
+#include "iotbox/core/logx.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+
+#if defined(IOTBOX_WITH_MQTT)
+#include <mosquitto.h>
+#endif
 
 namespace iotbox {
 
@@ -47,6 +53,207 @@ bool JsonLineCodec::encode(const Message& m, ByteBuffer& out) {
     out.data.assign(s.begin(), s.end());
     return true;
 }
+
+// ==================================================================
+//  MqttEndpoint — 真实客户端(libmosquitto)
+//    库线程收包 -> on_message -> deliver() -> 本层 injectInbound 流水线
+//    首次连不上不算启动失败: loop_start 会在后台按 1s..30s 退避重连, on_connect 里重订阅。
+// ==================================================================
+namespace {
+constexpr ConnId kMqttConnId = 99;      // 与 inspect_main 的 auth.allowConnection(99) 对齐
+}
+
+struct MqttEndpoint::Impl {
+    MqttEndpoint* owner = nullptr;
+    std::string host, clientId, username, password, topic;
+    int port = 1883;
+    int qos  = 1;
+    std::vector<std::string> subs;
+    std::atomic<bool> connected{false};
+    std::atomic<std::size_t> sent{0};
+    std::atomic<std::size_t> retainedDropped{0};
+    std::atomic<std::size_t> topicDropped{0};
+    std::atomic<std::size_t> received{0};
+#if defined(IOTBOX_WITH_MQTT)
+    ::mosquitto* mos = nullptr;
+#endif
+};
+
+MqttEndpoint::MqttEndpoint() : impl_(new Impl) { impl_->owner = this; }
+MqttEndpoint::~MqttEndpoint() { close(); }
+
+void MqttEndpoint::configure(const std::string& host, int port,
+                             const std::string& clientId,
+                             const std::string& username, const std::string& password,
+                             const std::string& topic, int qos) {
+    impl_->host     = host;
+    impl_->port     = port > 0 ? port : 1883;
+    impl_->clientId = clientId;
+    impl_->username = username;
+    impl_->password = password;
+    impl_->qos      = qos < 0 ? 1 : qos;
+    if (!topic.empty()) subscribeTopic(topic);
+}
+
+void MqttEndpoint::subscribeTopic(const std::string& t) {
+    if (t.empty()) return;
+    impl_->subs.push_back(t);
+    impl_->topic = t;                                  // 只需一个主订阅主题, 保留最近的
+#if defined(IOTBOX_WITH_MQTT)
+    if (impl_->mos && impl_->connected.load()) {
+        const int rc = mosquitto_subscribe(impl_->mos, nullptr, t.c_str(), impl_->qos);
+        if (rc == MOSQ_ERR_SUCCESS) logx::info("mqtt", "subscribe %s qos=%d", t.c_str(), impl_->qos);
+        else logx::warn("mqtt", "subscribe %s failed rc=%d (%s)", t.c_str(), rc, mosquitto_strerror(rc));
+    }
+#endif
+}
+
+bool MqttEndpoint::accepts(const std::string& topic) const {
+    if (impl_->subs.empty()) return true;              // 未配订阅: 全收(demo/单测语义)
+    for (const auto& s : impl_->subs)
+        if (!topic.empty() && topic.rfind(s, 0) == 0) return true;
+    return false;
+}
+
+bool MqttEndpoint::deliver(ConnId c, const std::string& topic, const ByteBuffer& b, bool retain) {
+    if (retain) {
+        impl_->retainedDropped.fetch_add(1);
+        logx::info("mqtt", "drop retained message topic=%s (%zuB) -> 历史任务不重放",
+                   topic.c_str(), b.data.size());
+        return false;
+    }
+    if (!accepts(topic)) {
+        impl_->topicDropped.fetch_add(1);
+        logx::warn("mqtt", "drop foreign topic=%s (expect %s)",
+                   topic.c_str(), impl_->topic.c_str());
+        return false;
+    }
+    if (!recv_) return false;
+    recv_(c, topic, b, false);
+    return true;
+}
+
+#if defined(IOTBOX_WITH_MQTT)
+void MqttEndpoint::onConnectCb(::mosquitto* mos, void* obj, int rc) {
+    auto* impl = static_cast<Impl*>(obj);
+    if (rc != 0) {
+        logx::warn("mqtt", "connect refused rc=%d (%s); retrying in background",
+                   rc, mosquitto_connack_string(rc));
+        return;
+    }
+    impl->connected.store(true);
+    logx::info("mqtt", "connected %s:%d as %s", impl->host.c_str(), impl->port,
+               impl->clientId.c_str());
+    if (!impl->topic.empty()) {
+        const int r = mosquitto_subscribe(mos, nullptr, impl->topic.c_str(), impl->qos);
+        if (r == MOSQ_ERR_SUCCESS)
+            logx::info("mqtt", "subscribe %s qos=%d ok", impl->topic.c_str(), impl->qos);
+        else
+            logx::warn("mqtt", "subscribe %s failed rc=%d (%s)", impl->topic.c_str(), r,
+                       mosquitto_strerror(r));
+    }
+}
+void MqttEndpoint::onDisconnectCb(::mosquitto*, void* obj, int rc) {
+    auto* impl = static_cast<Impl*>(obj);
+    impl->connected.store(false);
+    if (rc != 0) logx::warn("mqtt", "disconnected rc=%d (%s), will retry",
+                            rc, mosquitto_strerror(rc));
+}
+void MqttEndpoint::onMessageCb(::mosquitto*, void* obj, const ::mosquitto_message* msg) {
+    auto* impl = static_cast<Impl*>(obj);
+    if (!msg || !impl->owner) return;
+    impl->received.fetch_add(1);
+    ByteBuffer b;
+    b.data.assign(static_cast<const std::uint8_t*>(msg->payload),
+                  static_cast<const std::uint8_t*>(msg->payload) + msg->payloadlen);
+    logx::info("mqtt", "recv %zuB topic=%s qos=%d retain=%d",
+               b.data.size(), msg->topic ? msg->topic : "-", msg->qos, msg->retain ? 1 : 0);
+    impl->owner->deliver(kMqttConnId, msg->topic ? msg->topic : "", b, msg->retain != 0);
+}
+#endif
+
+bool MqttEndpoint::connect(const std::string& addr) {
+    if (impl_->host.empty()) return false;              // 没配 mqtt_ip: 保持空壳
+#if !defined(IOTBOX_WITH_MQTT)
+    logx::warn("mqtt", "not built with libmosquitto (IOTBOX_WITH_MQTT=OFF); %s:%d inert",
+               impl_->host.c_str(), impl_->port);
+    return false;
+#else
+    if (impl_->mos) return true;
+    std::string h = impl_->host;
+    int p = impl_->port;
+    if (!addr.empty()) {
+        const std::size_t colon = addr.rfind(':');
+        if (colon != std::string::npos) {
+            h = addr.substr(0, colon);
+            p = std::atoi(addr.c_str() + colon + 1);
+        } else {
+            h = addr;
+        }
+    }
+    static std::once_flag once;
+    std::call_once(once, [] { mosquitto_lib_init(); });
+
+    ::mosquitto* mos = ::mosquitto_new(impl_->clientId.empty() ? nullptr : impl_->clientId.c_str(),
+                                          true, impl_.get());
+    if (!mos) {
+        logx::warn("mqtt", "mosquitto_new failed (clientId=%s)", impl_->clientId.c_str());
+        return false;
+    }
+    if (!impl_->username.empty())
+        mosquitto_username_pw_set(mos, impl_->username.c_str(), impl_->password.c_str());
+    mosquitto_reconnect_delay_set(mos, 1, 30, true);    // 1s 起步指数退避, 上限 30s
+    mosquitto_connect_callback_set(mos, &onConnectCb);
+    mosquitto_disconnect_callback_set(mos, &onDisconnectCb);
+    mosquitto_message_callback_set(mos, &onMessageCb);
+
+    const int rc = mosquitto_connect(mos, h.c_str(), p, 60);
+    if (rc != MOSQ_ERR_SUCCESS)
+        logx::warn("mqtt", "initial connect %s:%d failed rc=%d (%s); background retry",
+                   h.c_str(), p, rc, mosquitto_strerror(rc));
+    impl_->mos = mos;
+    const int lrc = mosquitto_loop_start(mos);
+    if (lrc != MOSQ_ERR_SUCCESS) {
+        logx::warn("mqtt", "loop_start failed rc=%d (%s)", lrc, mosquitto_strerror(lrc));
+        mosquitto_destroy(mos);
+        impl_->mos = nullptr;
+        return false;
+    }
+    logx::info("mqtt", "client %s -> %s:%d topic=%s", impl_->clientId.c_str(), h.c_str(), p,
+               impl_->topic.c_str());
+    return true;
+#endif
+}
+
+void MqttEndpoint::close() {
+#if defined(IOTBOX_WITH_MQTT)
+    if (impl_->mos) {
+        mosquitto_disconnect(impl_->mos);
+        mosquitto_loop_stop(impl_->mos, true);
+        mosquitto_destroy(impl_->mos);
+        impl_->mos = nullptr;
+    }
+#endif
+    impl_->connected.store(false);
+}
+
+int MqttEndpoint::send(ConnId, const ByteBuffer&) {
+    impl_->sent.fetch_add(1);        // 平台不上行走 MQTT; 仅保留观测计数
+    return 0;
+}
+
+bool MqttEndpoint::enabled() const {
+#if defined(IOTBOX_WITH_MQTT)
+    return !impl_->host.empty();
+#else
+    return false;
+#endif
+}
+bool MqttEndpoint::connected()       const { return impl_->connected.load(); }
+std::size_t MqttEndpoint::sentCount()       const { return impl_->sent.load(); }
+std::size_t MqttEndpoint::retainedDropped() const { return impl_->retainedDropped.load(); }
+std::size_t MqttEndpoint::topicDropped()    const { return impl_->topicDropped.load(); }
+std::size_t MqttEndpoint::receivedCount()   const { return impl_->received.load(); }
 
 // ==================================================================
 //  EndpointManager
@@ -162,6 +369,25 @@ void PresentationLayer::init(const JsonPtr& config, IMessageBus* bus, IAuthServi
     codecs_.add(std::make_shared<JsonLineCodec>(ProtocolId::PRIVATE_TCP));
     // 建四类信令端点并接到收包流水线
     auto mqtt = std::make_shared<MqttEndpoint>();
+    // MQTT 是唯一真客户端: 从主配置取连接参数(与 app_config 的 mqtt_* 字段同名)
+    if (config) {
+        const Json& c = *config;
+        const std::string host = c.at("mqtt_ip").asString("");
+        if (!host.empty()) {
+            const std::string sip = c.at("sip").asString("");
+            std::string topic = c.at("mqtt_topic").asString("");
+            if (topic.empty() && !sip.empty()) topic = "/mengbian/intelligent/" + sip;
+            std::string cid = c.at("mqtt_client_id").asString("");
+            if (cid.empty() && !sip.empty()) cid = "mengbian-" + sip;
+            mqtt->configure(host,
+                            static_cast<int>(c.at("mqtt_port").asInt(1883)),
+                            cid,
+                            c.at("mqtt_username").asString(""),
+                            c.at("mqtt_password").asString(""),
+                            topic,
+                            static_cast<int>(c.at("mqtt_qos").asInt(1)));
+        }
+    }
     auto http = std::make_shared<HttpEndpoint>();
     auto ws   = std::make_shared<WebSocketEndpoint>();
     auto tcp  = std::make_shared<TcpEndpoint>();

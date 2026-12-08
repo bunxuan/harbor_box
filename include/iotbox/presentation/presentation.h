@@ -25,6 +25,10 @@
 #include "iotbox/core/common.h"
 #include "iotbox/core/runtime.h"
 
+// libmosquitto 的 C 类型: 全局作用域前向声明, 公共头不引 mosquitto.h
+struct mosquitto;
+struct mosquitto_message;
+
 namespace iotbox {
 
 // ————————————————————————————————————————————————
@@ -129,39 +133,45 @@ public:
     int  send(ConnId, const ByteBuffer&) override { return 0; }
     void onReceive(RecvCb cb) override { recv_ = std::move(cb); }
 };
+// MQTT 端点: 客户端语义(盒子主动连 broker)。
+//   编了 libmosquitto(IOTBOX_WITH_MQTT=ON) 且 configure() 给了 host 时, connect() 才是真连接:
+//   库线程收包 -> onMessage -> deliver() -> L1 流水线。否则保持空壳(不发包, 只计数), 便于单测。
 class MqttEndpoint final : public IEndpoint {
 public:
+    MqttEndpoint();
+    ~MqttEndpoint() override;
+
     ProtocolId protocol() const override { return ProtocolId::MQTT; }
-    bool listen(const std::string&) override { return true; }
-    bool connect(const std::string&) override { return true; }
-    void close() override {}
-    int  send(ConnId, const ByteBuffer&) override { ++sent_; return 0; }
+    bool listen(const std::string& addr) override { (void)addr; return false; }  // 只做客户端: 恒 false, 让 startAll 走 connect
+    bool connect(const std::string& addr) override;    // addr 为空时用 configure() 配的 host:port
+    void close() override;
+    int  send(ConnId, const ByteBuffer&) override;     // 平台不上行走 MQTT; 保留计数, 真发留空
     void onReceive(RecvCb cb) override { recv_ = std::move(cb); }
 
+    // 装配期配置: config.json 的 mqtt_ip/mqtt_port/mqtt_username/mqtt_password/mqtt_topic/sip
+    void configure(const std::string& host, int port,
+                   const std::string& clientId,
+                   const std::string& username, const std::string& password,
+                   const std::string& topic, int qos);
+
     // —— 订阅与前置过滤：等价 Python 版 client.subscribe(topic) + if not msg.retain ——
-    void subscribeTopic(const std::string& t) { subs_.push_back(t); }
-    bool accepts(const std::string& topic) const {
-        if (subs_.empty()) return true;                 // demo 未配订阅: 全收
-        for (const auto& s : subs_)
-            if (!topic.empty() && topic.rfind(s, 0) == 0) return true;
-        return false;
-    }
-    // 真实 paho 回调应调用本函数(而不是 simulateInbound)：先过滤 retain/topic, 再进 L1 流水线
-    bool deliver(ConnId c, const std::string& topic, const ByteBuffer& b, bool retain) {
-        if (retain) { ++retainedDropped_; return false; }
-        if (!accepts(topic)) { ++topicDropped_; return false; }
-        if (!recv_) return false;
-        recv_(c, topic, b, false);
-        return true;
-    }
-    std::size_t sentCount() const { return sent_; }
-    std::size_t retainedDropped() const { return retainedDropped_; }
-    std::size_t topicDropped() const { return topicDropped_; }
+    void subscribeTopic(const std::string& t);
+    bool accepts(const std::string& topic) const;
+    // 真实库回调走这里(而不是 simulateInbound)：先过滤 retain/topic, 再进 L1 流水线
+    bool deliver(ConnId c, const std::string& topic, const ByteBuffer& b, bool retain);
+
+    bool enabled()   const;              // 配了 mqtt_ip 且编了库
+    bool connected() const;
+    std::size_t sentCount()        const;
+    std::size_t retainedDropped()  const;
+    std::size_t topicDropped()     const;
+    std::size_t receivedCount()    const;
 private:
-    std::size_t sent_ = 0;               // 演示: 累计发送次数(观测上报是否发出)
-    std::size_t retainedDropped_ = 0;    // retain 消息被丢弃数(Python 版同样丢弃)
-    std::size_t topicDropped_ = 0;       // 非订阅主题丢弃数
-    std::vector<std::string> subs_;      // 订阅主题前缀(空=全收, 仅 demo)
+    struct Impl;                          // 库句柄/线程/状态藏在 cpp, 公共头不引 mosquitto.h
+    static void onConnectCb(::mosquitto* mos, void* obj, int rc);
+    static void onDisconnectCb(::mosquitto* mos, void* obj, int rc);
+    static void onMessageCb(::mosquitto* mos, void* obj, const ::mosquitto_message* msg);
+    std::unique_ptr<Impl> impl_;
 };
 
 // 端点总管: 装配期登记全部 Server/Client, 统一启停(你说的"开启各协议 Server/Client 并统一管理")

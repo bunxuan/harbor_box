@@ -19,7 +19,9 @@
 #include "iotbox/business/inspection/rknn_inspector.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -30,6 +32,9 @@
 
 using namespace iotbox;
 using namespace std::chrono_literals;
+
+static std::atomic<bool> gStop{false};
+extern "C" void iotboxInspectSignal(int) { gStop.store(true); }
 
 namespace {
 
@@ -53,22 +58,35 @@ PlatformId parsePlatform(const std::string& p) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
+    if (argc < 2) {
         std::fprintf(stderr,
-                     "usage: %s <config.json> <task.json> [--dry-run]\n",
+                     "usage: %s <config.json> [<task.json>] [--mqtt] [--dry-run]\n"
+                     "  <task.json>  先跑一单(永耀原始 payload)\n"
+                     "  --mqtt       常驻: 连 config 里的 mqtt_ip, 订阅 mqtt_topic, 等平台下发\n"
+                     "  --dry-run    报告用 RecordingHttpClient, 不真 POST\n",
                      argv[0]);
         return 2;
     }
     const std::string configPath = argv[1];
-    const std::string taskPath = argv[2];
+    std::string taskPath;
     bool dryRun = false;
-    for (int i = 3; i < argc; ++i) {
-        if (std::string(argv[i]) == "--dry-run") dryRun = true;
+    bool mqttMode = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--dry-run") dryRun = true;
+        else if (a == "--mqtt") mqttMode = true;
+        else if (!a.empty() && a[0] != '-') taskPath = a;
         else {
-            std::fprintf(stderr, "[inspect] unknown arg: %s\n", argv[i]);
+            std::fprintf(stderr, "[inspect] unknown arg: %s\n", a.c_str());
             return 2;
         }
     }
+    if (taskPath.empty() && !mqttMode) {
+        std::fprintf(stderr, "[inspect] need <task.json> or --mqtt\n");
+        return 2;
+    }
+    std::signal(SIGINT, iotboxInspectSignal);
+    std::signal(SIGTERM, iotboxInspectSignal);
 
     // —— 1) 统一配置装载（config.json 是唯一入口） ——
     AppConfig cfg;
@@ -213,32 +231,31 @@ int main(int argc, char** argv) {
         layer.enqueueEgress(m);
     });
 
-    // —— 7) 任务解码（永耀原始 payload，不是手写 Route） ——
-    const std::string taskText = readText(taskPath, err);
-    if (taskText.empty()) {
-        std::fprintf(stderr, "[inspect] task load failed: %s\n", err.c_str());
-        return 5;
-    }
-    ByteBuffer raw;
-    raw.data.assign(taskText.begin(), taskText.end());
+    // —— 7) 任务解码（--task 模式先跑一单；--mqtt 模式等 broker 下发） ——
+    int expected = 0;
     Message cmd;
-    JsonPtr direct = Json::parse(taskText);
-    if (direct && direct->isObject() && direct->has("tasks")) {
-        // 也接受已经归一好的 cmd/inspection JSON，现场排障时不用再包一层 event。
-        cmd.type = MsgType::COMMAND;
-        cmd.payload.topic = "cmd/inspection";
-        cmd.payload.json = direct;
-    } else {
-        YongYaoCodec codec;
-        codec.feed(raw);
-        if (!codec.decode(cmd)) {
-            std::fprintf(stderr, "[inspect] task decode failed: %s\n", taskPath.c_str());
+    if (!taskPath.empty()) {
+        const std::string taskText = readText(taskPath, err);
+        if (taskText.empty()) {
+            std::fprintf(stderr, "[inspect] task load failed: %s\n", err.c_str());
             return 5;
         }
-    }
-
-    int expected = 0;
-    if (cmd.payload.json) {
+        ByteBuffer raw;
+        raw.data.assign(taskText.begin(), taskText.end());
+        JsonPtr direct = Json::parse(taskText);
+        if (direct && direct->isObject() && direct->has("tasks")) {
+            // 也接受已经归一好的 cmd/inspection JSON，现场排障时不用再包一层 event。
+            cmd.type = MsgType::COMMAND;
+            cmd.payload.topic = "cmd/inspection";
+            cmd.payload.json = direct;
+        } else {
+            YongYaoCodec codec;
+            codec.feed(raw);
+            if (!codec.decode(cmd)) {
+                std::fprintf(stderr, "[inspect] task decode failed: %s\n", taskPath.c_str());
+                return 5;
+            }
+        }
         Json& tasks = (*cmd.payload.json)["tasks"];
         for (std::size_t i = 0; i < tasks.size(); ++i) {
             // 任务里没带 alarm_upload 时回落到 config.json 的 notify_url
@@ -249,27 +266,35 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < tasks.size(); ++i) {
             expected += static_cast<int>(tasks[i]["presets"].size());
         }
-    }
-    if (expected <= 0) {
-        std::fprintf(stderr, "[inspect] task has no presets\n");
-        return 5;
+        if (expected <= 0) {
+            std::fprintf(stderr, "[inspect] task has no presets\n");
+            return 5;
+        }
     }
 
     for (auto& c : caps) c->start();
     inf.start();
     orch.start();
     layer.start();
-    bus.publish(cmd);
+    if (cmd.payload.json) bus.publish(cmd);
 
-    const int waitMs = std::min(290000, expected * (hik.dwellMs + 5000) + 10000);
-    std::printf("[inspect] task=%s presets=%d wait<=%dms...\n",
-                taskPath.c_str(), expected, waitMs);
-    for (int i = 0; i < waitMs / 100; ++i) {
-        if (orch.phase() == InspPhase::DONE) break;
-        std::this_thread::sleep_for(100ms);
-    }
-    if (orch.phase() != InspPhase::DONE) {
-        std::printf("[inspect] wait timeout, phase=%d\n", static_cast<int>(orch.phase()));
+    if (mqttMode) {
+        // 常驻: MQTT 收包 -> L1 解码 -> bus -> Orchestrator, 每次任务异步跑, 不占网络线程。
+        std::printf("[inspect] mqtt mode: topic=%s, waiting for task (Ctrl-C to quit)\n",
+                    cfg.mqttTopic.c_str());
+        if (cmd.payload.json) std::printf("[inspect] preloaded task=%s published\n", taskPath.c_str());
+        while (!gStop.load()) std::this_thread::sleep_for(200ms);
+    } else {
+        const int waitMs = std::min(290000, expected * (hik.dwellMs + 5000) + 10000);
+        std::printf("[inspect] task=%s presets=%d wait<=%dms...\n",
+                    taskPath.c_str(), expected, waitMs);
+        for (int i = 0; i < waitMs / 100; ++i) {
+            if (orch.phase() == InspPhase::DONE) break;
+            std::this_thread::sleep_for(100ms);
+        }
+        if (orch.phase() != InspPhase::DONE) {
+            std::printf("[inspect] wait timeout, phase=%d\n", static_cast<int>(orch.phase()));
+        }
     }
 
     std::printf("[inspect] phase=%d processed=%zu reports=%zu aborted=%zu\n",

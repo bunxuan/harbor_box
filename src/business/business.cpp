@@ -133,7 +133,14 @@ static int jsonInt(const Json& v, int def = 0) {
 
 void InspectionOrchestrator::beginBatch(Json& cmdJson) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
-    abortRoutes();                                 // 新任务 = 最新覆盖: 旧路线立即作废
+    // 忙时拒绝: 上一单没跑完又来一条, 不打断当前路线(截断只会产出半份报告), 记日志丢弃。
+    // 平台一次下发已含全部通道; 要中途停止用 cmd/inspection-stop, 不要靠重复下发覆盖。
+    if (phase_ != InspPhase::IDLE && phase_ != InspPhase::DONE) {
+        logx::warn("orchestrator", "cmd/inspection rejected: busy (phase=%d, processed=%zu)",
+                   static_cast<int>(phase_), processedCount_);
+        return;
+    }
+    abortRoutes();                                 // 清上一单可能残留的路线状态
 
     batchId_ = cmdJson.at("message_id").asString("");
     if (batchId_.empty()) batchId_ = std::to_string(

@@ -44,7 +44,11 @@ cmake --build build -j
 ./build/iotbox_config_dump config/config.json
 
 # 生产巡检入口（板端，需 OpenCV + RKNN）
-./build/iotbox_inspect config/config.json task.json
+./build/iotbox_inspect config/config.json task.json       # 一次性：跑一单就退（现场排障）
+./build/iotbox_inspect config/config.json --mqtt          # 常驻：订阅 mqtt_topic，等平台下发
+
+# 真 MQTT 客户端需 libmosquitto（apt install libmosquitto-dev）；Windows 无此库默认 OFF，端点保持空壳
+cmake -B build -DIOTBOX_WITH_RKNN=ON -DIOTBOX_WITH_MQTT=ON
 
 # 实验室单通道入口：同一套 config.json，只跑一个本地通道、报告只打印
 ./build/iotbox_lab config/config.json task.json [--synthetic] [--rknn] [--channel N]
@@ -62,6 +66,13 @@ cmake --build build-arm -j
 - `--synthetic` 不接 NVR，用合成帧跑链路（与 `--rknn` 互斥）。
 
 组件级断言测试：`yongyao_test`（协议/判定/采图/执行单元全链路，50 项，退出码即结果）。
+
+**MQTT 下行（永耀平台 → 盒子）**：只有一种消息——整包巡检任务（`task_config[]`，每通道 `preset_algo[]` 只带 `preset_name/preset_id/preset_bus_id`），主题 `/mengbian/intelligent/<sip>`（`mqtt_topic` 可覆盖）。行为与 Python 版对齐：
+
+- `retain` 消息一律丢弃（broker 会重放上一次任务，重放等于白跑一遍）；
+- 一单没跑完又来一单 → 拒绝并记 `cmd/inspection rejected: busy`，不打断当前路线（要停用 `cmd/inspection-stop`）；
+- 断线按 1s→30s 指数退避由库自动重连，`on_connect` 里重新订阅；QoS 默认 1（`mqtt_qos` 可改）；
+- 报告不走 MQTT：仍按任务里的 `alarm_upload` POST。
 
 ## 设计要点速记
 

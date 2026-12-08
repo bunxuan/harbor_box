@@ -6,6 +6,7 @@
 #include "iotbox/presentation/presentation.h"
 #include "iotbox/vision/image_codec.h"
 
+#include <opencv2/imgcodecs.hpp>   // DEBUG_FRAME imread / NVR 字节 imdecode
 #include <opencv2/imgproc.hpp>
 
 #include <chrono>
