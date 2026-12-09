@@ -10,8 +10,10 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -97,6 +99,32 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
     cam->open(dc);
     devices.registerDevice(std::move(nvrOwned));
     control.attach(&devices);
+
+    // 启动自检：Python main.py 是先 get_channels() 轮询到相机上线才开 MQTT。
+    //   这里用一次「抓一帧」探活（等价：NVR 的 ISAPI 能应答），失败按 5s×5 重试，
+    //   避免板子上电顺序不一致时进程直接空转或退出。
+    if (!cfg.synthetic && cam) {
+        constexpr int kProbes = 5;
+        bool alive = false;
+        for (int i = 0; i < kProbes && !alive; ++i) {
+            YyCaptureMeta probeMeta;
+            FrameHandle probeFh{};
+            if (cam->snapshot(ch0, cfg.captureWidth, cfg.captureHeight, probeMeta, probeFh)) {
+                cam->pool().release(probeFh);
+                alive = true;
+                logx::info("assembly", "nvr %s ready (probe %d/%d)",
+                           cfg.nvrIp.c_str(), i + 1, kProbes);
+            } else if (i + 1 < kProbes) {
+                logx::warn("assembly", "nvr %s not ready (%d/%d), retry in 5s",
+                           cfg.nvrIp.c_str(), i + 1, kProbes);
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+            }
+        }
+        if (!alive) {
+            err = "nvr 未就绪: " + cfg.nvrIp + "（探活 5 次均失败）";
+            return false;
+        }
+    }
 
     // —— 4) 运行时 + 编排器 ——
     DefaultProfileProvider prof;

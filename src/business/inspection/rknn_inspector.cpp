@@ -9,6 +9,7 @@
 #include <rknn_api.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -158,6 +159,55 @@ float angleFromMask(const cv::Mat& mask) {
     return angle;
 }
 
+// Python instrument.sort_corners：和最小=左上, 最大=右下；(y-x) 最小=右上, 最大=左下
+std::array<cv::Point2f, 4> orderCorners(const std::vector<cv::Point>& p) {
+    int iTL = 0, iTR = 0, iBR = 0, iBL = 0;
+    float sMin = 1e9f, sMax = -1e9f, dMin = 1e9f, dMax = -1e9f;
+    for (int i = 0; i < 4; ++i) {
+        const float s = static_cast<float>(p[i].x + p[i].y);
+        const float d = static_cast<float>(p[i].y - p[i].x);   // np.diff([x,y]) = y - x
+        if (s < sMin) { sMin = s; iTL = i; }
+        if (s > sMax) { sMax = s; iBR = i; }
+        if (d < dMin) { dMin = d; iTR = i; }
+        if (d > dMax) { dMax = d; iBL = i; }
+    }
+    return {cv::Point2f(p[iTL]), cv::Point2f(p[iTR]),
+            cv::Point2f(p[iBR]), cv::Point2f(p[iBL])};
+}
+
+// Python instrument.read_angle 的透视矫正段：灰度 -> 高斯归一化 -> Otsu -> 最大轮廓
+//   -> 4 点透视拉正到 size×size。相机斜对仪表时把表盘拉正，指针角度才准。
+//   点数不足 4 或轮廓为空返回 false，由调用方退回直接 resize
+//   （Python 那种情况 approxPolyDP 会抛异常跳过该点，这里退化为缩放更宽容）。
+bool warpMeterRoi(const cv::Mat& src, int x1, int y1, int x2, int y2, int size, cv::Mat& out) {
+    const cv::Mat crop = src(cv::Rect(x1, y1, x2 - x1, y2 - y1));
+    cv::Mat gray, gauss, norm, mask;
+    cv::cvtColor(crop, gray, cv::COLOR_BGR2GRAY);
+    cv::GaussianBlur(gray, gauss, cv::Size(31, 31), 0);
+    cv::divide(gray, gauss, norm, 255.0);
+    cv::threshold(norm, mask, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    if (contours.empty()) return false;
+    const std::vector<cv::Point>* biggest = &contours.front();
+    for (const auto& c : contours)
+        if (cv::contourArea(c) > cv::contourArea(*biggest)) biggest = &c;
+
+    std::vector<cv::Point> approx;
+    cv::approxPolyDP(*biggest, approx, 0.02 * cv::arcLength(*biggest, true), true);
+    if (approx.size() != 4) return false;
+
+    const std::array<cv::Point2f, 4> srcPts = orderCorners(approx);
+    const std::array<cv::Point2f, 4> dstPts = {
+        cv::Point2f(0.f, 0.f), cv::Point2f(static_cast<float>(size), 0.f),
+        cv::Point2f(static_cast<float>(size), static_cast<float>(size)),
+        cv::Point2f(0.f, static_cast<float>(size))};
+    const cv::Mat M = cv::getPerspectiveTransform(srcPts.data(), dstPts.data());
+    cv::warpPerspective(crop, out, M, cv::Size(size, size));
+    return !out.empty();
+}
+
 bool decodeFrame(const FrameHandle& fh, FrameBlockPool& pool, cv::Mat& bgr) {
     FrameMeta meta;
     if (!pool.getMeta(fh, meta) || meta.bytesUsed == 0) return false;
@@ -263,9 +313,15 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
             int x2 = std::min(impl_->cfg.meterInput, static_cast<int>(d.x2) + ex);
             int y2 = std::min(impl_->cfg.meterInput, static_cast<int>(d.y2) + ex);
             if (x2 > x1 && y2 > y1) {
-                cv::Mat crop = meterIn(cv::Rect(x1, y1, x2 - x1, y2 - y1));
                 cv::Mat cropIn;
-                cv::resize(crop, cropIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+                // 先按 Python read_angle 做 4 点透视拉正；取不到 4 角点就退回直接缩放
+                if (!warpMeterRoi(meterIn, x1, y1, x2, y2, impl_->cfg.meterInput, cropIn)) {
+                    const cv::Mat crop = meterIn(cv::Rect(x1, y1, x2 - x1, y2 - y1));
+                    cv::resize(crop, cropIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+                }
+                // Python 送指针模型前转灰度 3 通道（表盘指针不吃颜色）
+                cv::cvtColor(cropIn, cropIn, cv::COLOR_BGR2GRAY);
+                cv::cvtColor(cropIn, cropIn, cv::COLOR_GRAY2BGR);
                 std::vector<RawOutput> segOut;
                 if (impl_->pointer.run(cropIn, segOut)) {
                     std::vector<DetBox> segBoxes;

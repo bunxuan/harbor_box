@@ -74,10 +74,17 @@ int CurlCliHttpClient::post(const std::string& url, const std::string& token,
     const std::string nullOut = "/dev/null";
 #endif
 
+    // 与 Python requests 版对齐：永耀网关前面可能有 WAF，缺 UA/Accept-Language 会被判非浏览器请求
     std::string cmd = "curl --silent --show-error --insecure --max-time " +
                       std::to_string(timeoutSec_) + " --output " + shellQuote(nullOut) +
                       " --write-out \"%{http_code}\" -H " +
-                      shellQuote("Content-Type: application/json");
+                      shellQuote("Content-Type: application/json") +
+                      " -H " + shellQuote("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                          "Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0") +
+                      " -H " + shellQuote("Accept-Language: zh-CN,zh;q=0.9,en;q=0.8,"
+                                          "en-GB;q=0.7,en-US;q=0.6") +
+                      " -H " + shellQuote("Connection: keep-alive");
     if (!token.empty()) {
         cmd += " -H " + shellQuote("token: " + token);
     }
