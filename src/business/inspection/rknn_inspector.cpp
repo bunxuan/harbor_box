@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -315,9 +316,16 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
             if (x2 > x1 && y2 > y1) {
                 cv::Mat cropIn;
                 // 先按 Python read_angle 做 4 点透视拉正；取不到 4 角点就退回直接缩放
-                if (!warpMeterRoi(meterIn, x1, y1, x2, y2, impl_->cfg.meterInput, cropIn)) {
+                const bool warped =
+                    warpMeterRoi(meterIn, x1, y1, x2, y2, impl_->cfg.meterInput, cropIn);
+                if (!warped) {
                     const cv::Mat crop = meterIn(cv::Rect(x1, y1, x2 - x1, y2 - y1));
                     cv::resize(crop, cropIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+                }
+                // 现场排障开关: 一眼看出这块表是被拉正了还是退化成缩放
+                if (std::getenv("IOTBOX_WARP_TRACE")) {
+                    logx::info("meter", "[meter] warp=%d roi=(%d,%d)-(%d,%d) in=%dx%d",
+                               warped ? 1 : 0, x1, y1, x2, y2, cropIn.cols, cropIn.rows);
                 }
                 // Python 送指针模型前转灰度 3 通道（表盘指针不吃颜色）
                 cv::cvtColor(cropIn, cropIn, cv::COLOR_BGR2GRAY);
