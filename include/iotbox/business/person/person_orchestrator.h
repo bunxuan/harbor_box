@@ -17,6 +17,8 @@
 #include "iotbox/core/runtime.h"
 #include "iotbox/business/person/person_inspector.h"
 
+#include <opencv2/core.hpp>   // sendAlarms 的签名用到 cv::Mat
+
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -52,6 +54,12 @@ struct PersonOptions {
     PersonInspectorConfig inspector;
 };
 
+// 一条待上报的告警：文案 + 该条要画框的检测（全框/head/fall 三类规则各一条）
+struct PersonAlarm {
+    const char*                  msg   = "";
+    std::vector<PersonDetection> boxes;
+};
+
 class PersonOrchestrator final : public WorkerUnitBase {
 public:
     static constexpr UnitId      kUnitId    = 120;
@@ -85,6 +93,8 @@ public:
 
 private:
     void cycle();
+    void sendAlarms(const PersonChannelCfg& ch, const cv::Mat& bgr,
+                    const std::vector<PersonAlarm>& list);    // 画框编码 + 组 JSON + 上报
     void report(Json& req, const std::string& alarm, int channel);
     bool halted() const { return stopReq_.load(); }
 

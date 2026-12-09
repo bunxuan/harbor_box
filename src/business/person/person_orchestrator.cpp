@@ -66,6 +66,53 @@ bool dumpFrame(const std::string& dir, int channel, unsigned long seq,
     return cv::imwrite(dst, drawBoxes(bgr, dets));
 }
 
+// 取一帧可喂模型的 BGR：DEBUG_FRAME 短路 -> NVR 抓图 -> 池内解码 -> 尺寸对齐。
+// why 仅在失败时有意义（给日志用）；解码复用 vision 的 decodeFrameToBgr（认 JPEG/BGR/RGB + stride）。
+bool acquireBgr(NvrDevice* dev, const PersonOptions& opt, int channel,
+                cv::Mat& bgr, const char*& why) {
+    const char* debugFrame = std::getenv("IOTBOX_PERSON_DEBUG_FRAME");
+    if (debugFrame && *debugFrame) {          // 联调口子：生产不设置即不生效
+        bgr = cv::imread(debugFrame, cv::IMREAD_COLOR);
+        why = "debug frame decode failed";
+        return !bgr.empty();
+    }
+    if (!dev) { why = "no nvr device"; return false; }
+
+    FrameHandle fh{};
+    YyCaptureMeta meta{};
+    if (!dev->snapshot(channel, opt.captureWidth, opt.captureHeight, meta, fh)) {
+        why = "snapshot failed";
+        return false;
+    }
+    const bool ok = decodeFrameToBgr(fh, dev->pool(), bgr);
+    dev->pool().release(fh);                  // 已解码成独立 cv::Mat，句柄可以立刻回池
+    if (!ok) { why = "decode failed"; return false; }
+
+    if (bgr.cols != opt.captureWidth || bgr.rows != opt.captureHeight) {
+        cv::Mat resized;
+        cv::resize(bgr, resized, cv::Size(opt.captureWidth, opt.captureHeight));
+        bgr = resized;
+    }
+    return true;
+}
+
+// Python yongyao_silence.do_silence 的三条规则：全框 -> 闯入；head -> 未戴帽；fall -> 跌倒
+std::vector<PersonAlarm> splitAlarms(const std::vector<PersonDetection>& dets,
+                                     std::size_t& nHead, std::size_t& nFall) {
+    std::vector<PersonAlarm> list;
+    if (!dets.empty()) list.push_back({"人员闯入", dets});
+    std::vector<PersonDetection> heads, falls;
+    for (const PersonDetection& d : dets) {
+        if (d.cls == "head") heads.push_back(d);
+        else if (d.cls == "fall") falls.push_back(d);
+    }
+    nHead = heads.size();
+    nFall = falls.size();
+    if (!heads.empty()) list.push_back({"检测到未佩戴安全帽", heads});
+    if (!falls.empty()) list.push_back({"检测到人员跌倒", falls});
+    return list;
+}
+
 } // namespace
 
 PersonOrchestrator::PersonOrchestrator() = default;
@@ -147,59 +194,42 @@ void PersonOrchestrator::report(Json& req, const std::string& alarm, int channel
     logx::warn("person", "no egress/http，丢弃告警 '%s' (ch=%d)", alarm.c_str(), channel);
 }
 
-void PersonOrchestrator::cycle() {
-    // 联调口子：IOTBOX_PERSON_DEBUG_FRAME=<图片路径> 时直接用该图代替 NVR 抓图，
-    // 用来在没有相机/没有人的现场验证「推理 -> 告警 -> 上报」这一段（生产不设置即不生效）。
-    const char* debugFrame = std::getenv("IOTBOX_PERSON_DEBUG_FRAME");
+void PersonOrchestrator::sendAlarms(const PersonChannelCfg& ch, const cv::Mat& bgr,
+                                    const std::vector<PersonAlarm>& list) {
+    for (const PersonAlarm& a : list) {
+        const std::string imageB64 = encodeFrame(bgr, a.boxes);
+        if (imageB64.empty()) {
+            logx::warn("person", "ch=%d encode image failed, skip alarm '%s'",
+                       ch.channel, a.msg);
+            continue;
+        }
+        Json req = Json::object();
+        req["alarmInfo"]      = Json(a.msg);
+        req["channel_number"] = Json(ch.businessChannel);
+        req["device_num"]     = Json(opt_.sip);
+        req["image"]          = Json(imageB64);
+        req["status"]         = Json(1);
+        req["time"]           = Json(nowString());
+        report(req, a.msg, ch.channel);
+        ++alarms_;
+    }
+}
 
+void PersonOrchestrator::cycle() {
     for (const PersonChannelCfg& ch : opt_.channels) {
         if (halted()) return;
 
-        FrameHandle fh{};
-        YyCaptureMeta meta{};
-        FrameMeta fm{};
+        // 1) 取一帧 BGR（DEBUG_FRAME 短路 / NVR 抓图 / 池内解码 / 尺寸对齐）
         cv::Mat bgr;
-
-        if (debugFrame && *debugFrame) {
-            bgr = cv::imread(debugFrame, cv::IMREAD_COLOR);
-            if (bgr.empty()) {
-                ++captureFail_;
-                logx::warn("person", "debug frame decode failed: %s", debugFrame);
-                continue;
-            }
-            ++captures_;
-        } else {
-            if (!dev_ || !dev_->snapshot(ch.channel, opt_.captureWidth, opt_.captureHeight, meta, fh)) {
-                ++captureFail_;
-                logx::warn("person", "ch=%d snapshot failed", ch.channel);
-                continue;
-            }
-            ++captures_;
-
-            const void* data = dev_->pool().map(fh);
-            if (dev_->pool().getMeta(fh, fm) && fm.bytesUsed > 0 && data) {
-                cv::Mat raw(1, static_cast<int>(fm.bytesUsed), CV_8UC1, const_cast<void*>(data));
-                if (fm.format == FrameFormat::JPEG) {
-                    bgr = cv::imdecode(raw, cv::IMREAD_COLOR);
-                } else if (fm.format == FrameFormat::BGR && fm.width > 0 && fm.height > 0) {
-                    bgr = cv::Mat(fm.height, fm.width, CV_8UC3, const_cast<void*>(data)).clone();
-                }
-            }
-            dev_->pool().release(fh);
-        }
-
-        if (bgr.empty()) {
+        const char* why = "";
+        if (!acquireBgr(dev_.get(), opt_, ch.channel, bgr, why)) {
             ++captureFail_;
-            logx::warn("person", "ch=%d decode failed (%u bytes)",
-                       ch.channel, static_cast<unsigned>(fm.bytesUsed));
+            logx::warn("person", "ch=%d %s", ch.channel, why);
             continue;
         }
-        if (bgr.cols != opt_.captureWidth || bgr.rows != opt_.captureHeight) {
-            cv::Mat resized;
-            cv::resize(bgr, resized, cv::Size(opt_.captureWidth, opt_.captureHeight));
-            bgr = resized;
-        }
+        ++captures_;
 
+        // 2) 推理
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<PersonDetection> dets;
         if (!inspector_.recognize(bgr, dets)) {
@@ -209,46 +239,23 @@ void PersonOrchestrator::cycle() {
         const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - t0).count();
 
-        // Python yongyao_silence.do_silence 的三条规则：全框 -> 闯入；head -> 未戴帽；fall -> 跌倒
-        struct Alarm { const char* msg; std::vector<PersonDetection> boxes; };
-        std::vector<Alarm> list;
-        if (!dets.empty()) list.push_back({"人员闯入", dets});
-        std::vector<PersonDetection> heads, falls;
-        for (const PersonDetection& d : dets) {
-            if (d.cls == "head") heads.push_back(d);
-            else if (d.cls == "fall") falls.push_back(d);
-        }
-        if (!heads.empty()) list.push_back({"检测到未佩戴安全帽", heads});
-        if (!falls.empty()) list.push_back({"检测到人员跌倒", falls});
+        // 3) 三条规则 -> 逐条上报
+        std::size_t nHead = 0, nFall = 0;
+        const std::vector<PersonAlarm> list = splitAlarms(dets, nHead, nFall);
+        sendAlarms(ch, bgr, list);
 
-        for (const Alarm& a : list) {
-            const std::string imageB64 = encodeFrame(bgr, a.boxes);
-            if (imageB64.empty()) {
-                logx::warn("person", "ch=%d encode image failed, skip alarm '%s'",
-                           ch.channel, a.msg);
-                continue;
-            }
-            Json req = Json::object();
-            req["alarmInfo"]      = Json(a.msg);
-            req["channel_number"] = Json(ch.businessChannel);
-            req["device_num"]     = Json(opt_.sip);
-            req["image"]          = Json(imageB64);
-            req["status"]         = Json(1);
-            req["time"]           = Json(nowString());
-            report(req, a.msg, ch.channel);
-            ++alarms_;
-        }
-
+        // 4) 联调落图（生产 dumpDir_ 为空，整段跳过）
         if (!dumpDir_.empty()) {
             const unsigned long seq = cycles_.load();
             if (dumpFrame(dumpDir_, ch.channel, seq, bgr, dets))
-                logx::info("person", "ch=%d dump person_ch%d_%03lu.jpg", ch.channel, ch.channel, seq);
+                logx::info("person", "ch=%d dump person_ch%d_%03lu.jpg",
+                           ch.channel, ch.channel, seq);
             else
                 logx::warn("person", "ch=%d dump failed: %s", ch.channel, dumpDir_.c_str());
         }
 
         logx::info("person", "ch=%d dets=%zu head=%zu fall=%zu alarms=%zu (%lldms)",
-                   ch.channel, dets.size(), heads.size(), falls.size(), list.size(), ms);
+                   ch.channel, dets.size(), nHead, nFall, list.size(), ms);
     }
     ++cycles_;
 }
