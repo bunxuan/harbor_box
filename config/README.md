@@ -7,7 +7,7 @@ config.json        配置入口：NVR / MQTT / 抓图尺寸 / 报告地址 / 池
 camera.json        业务通道 -> 本地 NVR 通道
 model.json         RKNN 模型路径、platform、阈值
 calibration.json   365 条业务点（ROI、type、standardImg）
-standard/          71 张 standardImg 对应的标准图
+standard/          71 张 standardImg 对应的标准图（现场数据，不入库；clone 后需自行放置）
 ```
 
 启动：

@@ -32,3 +32,7 @@ config/secrets.json
 # IDE
 .vscode/
 .idea/
+
+# 现场数据：标准图/调试截图体积大且属现场资产，不入库
+/config/standard/*
+/docs/person_probe/*.jpg
