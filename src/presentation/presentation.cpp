@@ -301,25 +301,22 @@ bool AuthService::checkJwt(const std::string& token, Permission& outRole) {
 }
 
 // ==================================================================
-//  MessageBus — 混合分派(同Lane直通/跨Lane入队) + COW 无锁读 + 重入深度保护
-//  见《交互下钻设计.md》§3.3
+//  MessageBus — 单一投递路径(全部回调) + COW 无锁读 + 每线程重入上限
 // ==================================================================
 // 写订阅: COW——复制旧表 + 追加新项, 原子换指针; 读者永远持一份不可变快照, 无锁遍历。
 void MessageBus::subscribe(const std::string& topic, Handler h) {
     std::lock_guard<std::mutex> g(mapMtx_);
     auto old = table_[topic];
-    auto nv  = std::make_shared<std::vector<Sub>>();
-    if (old) *nv = *old;                              // 拷旧订阅
-    nv->push_back(Sub{ std::move(h), nullptr, true });// 新: 直通
+    auto nv  = std::make_shared<std::vector<Handler>>();
+    if (old) *nv = *old;                     // 拷旧订阅
+    nv->push_back(std::move(h));
     table_[topic] = nv;
 }
 void MessageBus::subscribe(const std::string& topic, QueueHandle<Message> q) {
-    std::lock_guard<std::mutex> g(mapMtx_);
-    auto old = table_[topic];
-    auto nv  = std::make_shared<std::vector<Sub>>();
-    if (old) *nv = *old;
-    nv->push_back(Sub{ nullptr, std::move(q), false });// 新: 队列(跨 Lane)
-    table_[topic] = nv;
+    if (!q) return;
+    // 队列订阅 = 一个"把消息推进去"的回调: publish 不再需要知道队列的存在,
+    // 换线程/背压由队列自身的 DropPolicy 决定, 与直通共用同一张订阅表。
+    subscribe(topic, [q](const Message& m) { q->tryPush(Message(m)); });
 }
 MessageBus::Subs MessageBus::snapshot(const std::string& topic) const {
     std::lock_guard<std::mutex> g(mapMtx_);           // 仅在"取指针"这一瞬持锁
@@ -327,28 +324,25 @@ MessageBus::Subs MessageBus::snapshot(const std::string& topic) const {
     return it == table_.end() ? nullptr : it->second;  // 之后遍历都在快照上, 不阻塞写者
 }
 void MessageBus::publish(const Message& m) {
-    if (!m.timestamp) { /* 允许 0 时间戳, 交给调用方 */ }
-    // BLK-1: 每线程独立重入计数(而非共享 atomic), 避免并发 publish 互相顶高深度导致随机丢消息。
-    static thread_local int depth = 0;
+    // 重入计数必须是每线程的: 共享计数会被无关线程顶高, 导致随机丢消息。
+    // 只有 handler 里再 publish 同一主题才会累计, 超过 MAXR 直接丢弃而不是爆栈。
+    static thread_local int  depth  = 0;
+    static thread_local bool warned = false;
     Subs subs = snapshot(m.payload.topic);             // 无锁读快照
     if (!subs) return;
-    for (const auto& s : *subs) {
-        if (s.direct) {
-            // 直调分支: 重入深度保护, 超限则若有队列就转投队列, 否则丢弃(防递归爆栈)
-            if (++depth > MAXR) {
-                --depth;
-                if (s.queue) s.queue->tryPush(Message(m));
-                continue;
-            }
-            if (s.handler) s.handler(m);
+    for (const auto& h : *subs) {
+        if (++depth > MAXR) {
             --depth;
-        } else {
-            // 队列分支: 交给对方 Lane 的输入队列, 按 topic 建队列时已定 DropPolicy
-            if (s.queue) {
-                Message copy = m;                      // 入队拷一份, 保证所有权独占
-                s.queue->tryPush(std::move(copy));
+            if (!warned) {                             // 每线程只喊一次, 避免刷屏
+                warned = true;
+                logx::warn("bus", "publish 重入超过 %d 层，丢弃 topic=%s"
+                                  "（是不是 handler 里又发布了同一主题？）",
+                           MAXR, m.payload.topic.c_str());
             }
+            continue;
         }
+        h(m);
+        --depth;
     }
 }
 std::size_t MessageBus::subscriberCount(const std::string& topic) const {

@@ -271,16 +271,23 @@ private:
 
 // ————————————————————————————————————————————————
 //  统一消息总线: L1 与 L2 之间唯一通道(归一 Message 的发布/订阅)。
-//  按《交互下钻设计.md》§3 实现混合分派 + COW 无锁读 + 重入深度保护:
-//    同 Lane 订阅 -> 直通 handler(快);  跨 Lane 订阅 -> 入对方队列(隔离/背压)。
+//
+//  只有一条投递路径: publish 遍历订阅表快照、逐个调回调。
+//    "直通 / 换线程"是**订阅时**的选择, 不是总线运行期判断:
+//      传 Handler       -> 就在发布者线程里跑(适合置位、记账这类微秒级动作)
+//      传 QueueHandle   -> 内部包成"tryPush 进队列"的回调, 由对方线程处理
+//  两种用法共享同一份数据结构, publish 里没有任何分支。
+//
+//  并发: COW 快照(订阅只在装配期发生, publish 高频且完全无锁) +
+//        每线程重入深度上限(防 handler 里再 publish 同一 topic 递归爆栈)。
 // ————————————————————————————————————————————————
 class IMessageBus {
 public:
     using Handler = std::function<void(const Message&)>;
     virtual ~IMessageBus() = default;
-    // 直通订阅(同线程, 立即回调): 适合与发布者同 Lane 的轻量监听者
+    // 直通订阅: 回调在发布者线程执行
     virtual void subscribe(const std::string& topic, Handler h) = 0;
-    // 队列订阅(跨线程): 消息进对方 Lane 的输入队列, 由对方线程处理
+    // 队列订阅: 消息拷一份进对方队列, 由对方 Lane 的线程处理(隔离/背压)
     virtual void subscribe(const std::string& topic, QueueHandle<Message> q) = 0;
     virtual void publish(const Message& m) = 0;
 };
@@ -292,13 +299,8 @@ public:
     void publish(const Message& m) override;
     std::size_t subscriberCount(const std::string& topic) const;
 private:
-    // 单个订阅项: 要么直通(有 handler 且 direct), 要么入队(有 queue)
-    struct Sub {
-        Handler            handler;   // 直通回调(direct 时有值)
-        QueueHandle<Message> queue;   // 队列出口(跨 Lane 时有值)
-        bool               direct;    // 布线期决定: true=同Lane直通, false=跨Lane入队
-    };
-    using Subs = std::shared_ptr<const std::vector<Sub>>;   // 不可变订阅表快照(COW)
+    // 订阅项只有一种形态: 回调。队列订阅在 subscribe 时就地包成"tryPush 进队列"回调。
+    using Subs = std::shared_ptr<const std::vector<Handler>>;   // 不可变订阅表快照(COW)
 
     Subs snapshot(const std::string& topic) const;          // 无锁读: 拿当前 shared_ptr 快照
     mutable std::mutex      mapMtx_;                        // 仅写(增订阅)时加锁; 读走快照不阻塞
