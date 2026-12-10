@@ -8,6 +8,7 @@
 #include "iotbox/business/business.h"
 
 #include "iotbox/core/logx.h"
+#include "iotbox/core/topics.h"
 
 namespace iotbox {
 
@@ -20,7 +21,7 @@ void InspectionOrchestrator::init(RuntimeManager& rt) {
     if (input_) {
         // 背压丢弃: evt/yy-recognized 带帧句柄(报告出图用), 丢消息必须把帧还回池
         input_->setDiscardHook([this](Task& t) {
-            if (t.payload.topic == "evt/yy-recognized") {
+            if (t.payload.topic == topics::kEvtYyRecognized) {
                 const FrameHandle h = unpackHandle(t);
                 if (h && framePool_) framePool_->release(h);
             }
@@ -34,16 +35,16 @@ void InspectionOrchestrator::attach(RuntimeManager& rt, DeviceManager* dev, IMes
 
 void InspectionOrchestrator::handleNow(Task& t) {
     const std::string& topic = t.payload.topic;
-    if (topic == "cmd/inspection") {
+    if (topic == topics::kCmdInspection) {
         // 载荷带 tasks[] = YongYaoCodec 归一任务；缺 tasks[] 视为无效命令，直接忽略。
         if (t.payload.json && (*t.payload.json)["tasks"].isArray()) {
             beginBatch(*t.payload.json);       // 折成 N 条 Route 并整条下发, 立即返回
         }
-    } else if (topic == "cmd/inspection-stop") {
+    } else if (topic == topics::kCmdInspectionStop) {
         requestStop();                         // 停止: 推进到下一步时中止(不阻塞等待)
-    } else if (topic == "evt/yy-captured") {
+    } else if (topic == topics::kEvtYyCaptured) {
         onCaptured(t);                         // 采集单元回流: 帧 -> 投推理 / 失败跳过
-    } else if (topic == "evt/yy-recognized") {
+    } else if (topic == topics::kEvtYyRecognized) {
         onRecognized(t);                       // 推理单元回流: 判定 -> 上报 -> 推下一步
     }
 }

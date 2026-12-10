@@ -7,6 +7,7 @@
 #include "iotbox/business/business.h"
 
 #include "iotbox/core/logx.h"
+#include "iotbox/core/topics.h"
 #include "iotbox/vision/offset_estimator.h"
 
 #include <chrono>
@@ -128,7 +129,7 @@ void YyCaptureUnit::attach(DeviceManager* devices, IDeviceControlService* ctl, D
 }
 
 void YyCaptureUnit::handleNow(Task& t) {
-    if (t.payload.topic != "cmd/yy-run" || !t.payload.json) return;
+    if (t.payload.topic != topics::kCmdYyRun || !t.payload.json) return;
     const std::uint32_t e = static_cast<std::uint32_t>(t.payload.json->at("epoch").asInt(0));
     if (e < epoch_.load()) return;      // 队列里残留的旧 Route(已被新任务/停止作废)
     abortReq_.store(false);             // 新路线开始: 清掉上一任务遗留的中止标志
@@ -172,7 +173,7 @@ static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
                          const CaptureOutcome& out) {
     Task ev;
     ev.type = MsgType::EVENT;
-    ev.payload.topic = "evt/yy-captured";
+    ev.payload.topic = topics::kEvtYyCaptured;
     Json r = Json::object();
     r["routeId"]  = Json(routeId);
     r["presetSn"] = Json(static_cast<std::int64_t>(sn));
@@ -227,7 +228,7 @@ void YyInferUnit::init(RuntimeManager& rt) {
     WorkerUnitBase::init(rt);
     if (input_) {
         input_->setDiscardHook([this](Task& t) {
-            if (t.payload.topic == "cmd/yy-infer") {
+            if (t.payload.topic == topics::kCmdYyInfer) {
                 const FrameHandle h = unpackHandle(t);
                 if (h && pool_) pool_->release(h);
             }
@@ -242,7 +243,7 @@ void YyInferUnit::attach(FrameBlockPool* pool, IInspector* insp, InspectionOrche
 }
 
 void YyInferUnit::handleNow(Task& t) {
-    if (t.payload.topic != "cmd/yy-infer" || !t.payload.json) return;
+    if (t.payload.topic != topics::kCmdYyInfer || !t.payload.json) return;
     Json& p = *t.payload.json;
     const std::string routeId = p.at("routeId").asString("");
     const int sn    = static_cast<int>(p.at("presetSn").asInt());
@@ -258,7 +259,7 @@ void YyInferUnit::handleNow(Task& t) {
     // 识别框保持原始(抓图域)坐标: 偏移只在 judge 里扣一次, 避免双重平移
     Task ev;
     ev.type = MsgType::EVENT;
-    ev.payload.topic = "evt/yy-recognized";
+    ev.payload.topic = topics::kEvtYyRecognized;
     Json r = Json::object();
     r["routeId"]  = Json(routeId);
     r["presetSn"] = Json(static_cast<std::int64_t>(sn));

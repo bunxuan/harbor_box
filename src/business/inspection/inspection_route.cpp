@@ -6,6 +6,7 @@
 #include "iotbox/business/business.h"
 
 #include "iotbox/core/logx.h"
+#include "iotbox/core/topics.h"
 
 #include <chrono>
 #include <string>
@@ -115,7 +116,7 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
     }
     Task q;
     q.type = MsgType::COMMAND;
-    q.payload.topic = "cmd/yy-run";
+    q.payload.topic = topics::kCmdYyRun;
     Json run = Json::object();
     run["routeId"] = Json(r.taskId);
     run["taskId"]  = Json(r.taskId);

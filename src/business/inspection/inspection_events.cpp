@@ -7,6 +7,7 @@
 #include "iotbox/business/business.h"
 
 #include "iotbox/core/logx.h"
+#include "iotbox/core/topics.h"
 
 #include <chrono>
 #include <string>
@@ -55,7 +56,7 @@ void InspectionOrchestrator::onCaptured(Task& t) {
     // —— 有帧: 一次推理服务该物理位下的全部业务点(帧所有权随消息转移) ——
     Task q;
     q.type = MsgType::COMMAND;
-    q.payload.topic = "cmd/yy-infer";
+    q.payload.topic = topics::kCmdYyInfer;
     Json ip = Json::object();
     ip["routeId"]  = Json(routeId);
     ip["presetSn"] = Json(static_cast<std::int64_t>(sn));
@@ -157,7 +158,7 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         Message ev;
         ev.type = MsgType::EVENT;
         ev.origin = ProtocolId::MQTT;
-        ev.payload.topic = "evt/inspection-report";
+        ev.payload.topic = topics::kEvtInspectionReport;
         ev.payload.json = rep;
         ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
         ev.egressToken = reportToken_;

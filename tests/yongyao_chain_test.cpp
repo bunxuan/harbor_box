@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "iotbox/core/json.h"
+#include "iotbox/core/topics.h"
 #include "iotbox/business/business.h"
 #include "iotbox/presentation/yongyao_codec.h"
 
@@ -346,9 +347,9 @@ int main() {
         ins.setScene(3, { {"YiBiao", 0.95f, 210, 310, 310, 410, 45.f} });
         ins.setScene(5, { {"box_open", 0.90f, 100, 100, 200, 200} });
 
-        bus.subscribe("cmd/inspection", orch.inputQueue());
-        bus.subscribe("evt/inspection-report", [&](const Message& m) { layer.enqueueEgress(m); });
-        bus.subscribe("cmd/inspection-stop", [&](const Message&) { orch.requestStop(); });
+        bus.subscribe(topics::kCmdInspection, orch.inputQueue());
+        bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) { layer.enqueueEgress(m); });
+        bus.subscribe(topics::kCmdInspectionStop, [&](const Message&) { orch.requestStop(); });
         capUnit.start();
         infUnit.start();
         orch.start();
@@ -429,7 +430,7 @@ int main() {
         layer.codecs().add(std::make_shared<YongYaoCodec>());
         auth.allowConnection(7);
         std::size_t inbound = 0;
-        bus.subscribe("cmd/inspection-stop", [&](const Message&) { ++inbound; });
+        bus.subscribe(topics::kCmdInspectionStop, [&](const Message&) { ++inbound; });
         const ByteBuffer stop = toBytes("{\"event\":\"/polling_task_stop\"}");
         layer.injectInbound(ProtocolId::MQTT, 8, stop);
         check(inbound == 0, "T7.7 unauthorized connection dropped before bus");

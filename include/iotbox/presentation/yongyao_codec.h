@@ -44,6 +44,7 @@
 
 #include <string>
 
+#include "iotbox/core/topics.h"
 #include "iotbox/presentation/presentation.h"
 
 namespace iotbox {
@@ -56,11 +57,12 @@ public:
     bool decode(Message& out) override;
     bool encode(const Message& m, ByteBuffer& out) override;
 
-    // 归一主题常量（L2 订阅用同一份字符串，避免散落魔法串）
-    static constexpr const char* TOPIC_CMD_INSPECTION      = "cmd/inspection";
-    static constexpr const char* TOPIC_CMD_INSPECTION_STOP = "cmd/inspection-stop";
-    static constexpr const char* TOPIC_EVT_YONGYAO         = "evt/yongyao";
-    static constexpr const char* TOPIC_EVT_REPORT          = "evt/inspection-report";
+    // 归一主题：值统一在 iotbox/core/topics.h，这里只是既有引用的别名
+    // （新代码直接用 topics::kCmdInspection 等，不要再加第二份字面量）
+    static constexpr const char* TOPIC_CMD_INSPECTION      = topics::kCmdInspection;
+    static constexpr const char* TOPIC_CMD_INSPECTION_STOP = topics::kCmdInspectionStop;
+    static constexpr const char* TOPIC_EVT_YONGYAO         = topics::kEvtYongyao;
+    static constexpr const char* TOPIC_EVT_REPORT          = topics::kEvtInspectionReport;
 private:
     ProtocolId  proto_;
     std::string buf_;              // 粘包缓冲
