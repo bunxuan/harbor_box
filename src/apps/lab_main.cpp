@@ -14,6 +14,7 @@
 
 #include "iotbox/core/json.h"
 #include "iotbox/core/logx.h"
+#include "iotbox/core/topics.h"
 #include "iotbox/presentation/yongyao_codec.h"
 
 #include <algorithm>
@@ -93,9 +94,9 @@ int main(int argc, char** argv) {
                configPath.c_str(), a.channel, a.cfg.synthetic ? "synthetic" : "nvr");
 
     // 报告只打印；报告出口是入口自己的事，不进装配
-    a.bus.subscribe("cmd/inspection", a.orch.inputQueue());
-    a.bus.subscribe("cmd/inspection-stop", [&a](const Message&) { a.orch.requestStop(); });
-    a.bus.subscribe("evt/inspection-report", [](const Message& m) {
+    a.bus.subscribe(topics::kCmdInspection, a.orch.inputQueue());
+    a.bus.subscribe(topics::kCmdInspectionStop, [&a](const Message&) { a.orch.requestStop(); });
+    a.bus.subscribe(topics::kEvtInspectionReport, [](const Message& m) {
         logx::info("lab report", "%s", m.payload.json ? m.payload.json->dump().c_str() : "{}");
     });
 
@@ -119,6 +120,15 @@ int main(int argc, char** argv) {
         return 5;
     }
 
+    // 等待上限估算：单预置位 ≈ dwellMs(云台驻留) + 5s(goto/抓图/最多3次重抓/推理/判定)，
+    // 整单再加 10s 固定余量（拆 Route、首条入队、egress 排干）。
+    // 封顶 290s：lab 是单通道调试入口，任务通常 5~10 个物理位(75~150s)；
+    //   超过 19 个位(≈295s)说明任务或云台异常，再等只会拖住调试。
+    static constexpr int kPerPresetOverheadMs = 5000;
+    static constexpr int kBatchFixedMs        = 10000;
+    static constexpr int kWaitCapMs           = 290000;
+    static constexpr int kWaitEmptyMs         = 30000;   // 任务里没 presets 时兜底
+
     int expected = 0;
     if (cmd.payload.json) {
         Json& tasks = (*cmd.payload.json)["tasks"];
@@ -126,8 +136,10 @@ int main(int argc, char** argv) {
             expected += static_cast<int>(tasks[i]["presets"].size());
         }
     }
-    const int waitMs = std::min(expected > 0 ? expected * (a.hik.dwellMs + 5000) + 10000 : 30000,
-                                290000);
+    const int waitMs = std::min(
+        expected > 0 ? expected * (a.hik.dwellMs + kPerPresetOverheadMs) + kBatchFixedMs
+                     : kWaitEmptyMs,
+        kWaitCapMs);
     a.bus.publish(cmd);
 
     logx::info("", "[lab] task sent: %s, %d point(s), wait up to %ds...",

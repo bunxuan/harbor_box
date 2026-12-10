@@ -13,6 +13,7 @@
 
 #include "iotbox/core/json.h"
 #include "iotbox/core/logx.h"
+#include "iotbox/core/topics.h"
 #include "iotbox/presentation/yongyao_codec.h"
 
 #include <algorithm>
@@ -48,7 +49,30 @@ std::string readText(const std::string& path, std::string& err) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
+    // 位置参数按出现顺序绑定: 第 1 个非 - 开头 = config, 第 2 个 = task.json。
+    // flag 放在前面也成立(`--mqtt cfg.json` 不会再被当成文件路径)。
+    std::string configPath;
+    std::string taskPath;
+    bool dryRun = false;
+    bool mqttMode = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--dry-run") dryRun = true;
+        else if (a == "--mqtt") mqttMode = true;
+        else if (!a.empty() && a[0] != '-') {
+            if (configPath.empty()) configPath = a;
+            else if (taskPath.empty()) taskPath = a;
+            else {
+                logx::warn("", "[inspect] 多余的位置参数: %s\n", a.c_str());
+                return 2;
+            }
+        }
+        else {
+            logx::warn("", "[inspect] unknown arg: %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (configPath.empty()) {
         logx::warn("",
                      "usage: %s <config.json> [<task.json>] [--mqtt] [--dry-run]\n"
                      "  <task.json>  先跑一单(永耀原始 payload)\n"
@@ -56,20 +80,6 @@ int main(int argc, char** argv) {
                      "  --dry-run    报告用 RecordingHttpClient, 不真 POST\n",
                      argv[0]);
         return 2;
-    }
-    const std::string configPath = argv[1];
-    std::string taskPath;
-    bool dryRun = false;
-    bool mqttMode = false;
-    for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--dry-run") dryRun = true;
-        else if (a == "--mqtt") mqttMode = true;
-        else if (!a.empty() && a[0] != '-') taskPath = a;
-        else {
-            logx::warn("", "[inspect] unknown arg: %s\n", a.c_str());
-            return 2;
-        }
     }
     if (taskPath.empty() && !mqttMode) {
         logx::warn("", "[inspect] need <task.json> or --mqtt\n");
@@ -126,9 +136,9 @@ int main(int argc, char** argv) {
     layer.setHttpClient(http);
 
     std::size_t reports = 0;
-    bus.subscribe("cmd/inspection", orch.inputQueue());
-    bus.subscribe("cmd/inspection-stop", [&orch](const Message&) { orch.requestStop(); });
-    bus.subscribe("evt/inspection-report", [&](const Message& m) {
+    bus.subscribe(topics::kCmdInspection, orch.inputQueue());
+    bus.subscribe(topics::kCmdInspectionStop, [&orch](const Message&) { orch.requestStop(); });
+    bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) {
         ++reports;
         layer.enqueueEgress(m);
     });
@@ -148,7 +158,7 @@ int main(int argc, char** argv) {
         if (direct && direct->isObject() && direct->has("tasks")) {
             // 也接受已经归一好的 cmd/inspection JSON，现场排障时不用再包一层 event。
             cmd.type = MsgType::COMMAND;
-            cmd.payload.topic = "cmd/inspection";
+            cmd.payload.topic = topics::kCmdInspection;
             cmd.payload.json = direct;
         } else {
             YongYaoCodec codec;

@@ -16,6 +16,7 @@
 // 不连 NVR/PTZ；用 ReplayNvrDevice 把 channel+preset 映射到 JPEG，
 // 后面 YyCaptureUnit -> YyInferUnit -> InspectionJudge 原样复用。
 #include "iotbox/core/json.h"
+#include "iotbox/core/topics.h"
 #include "iotbox/business/business.h"
 #include "iotbox/presentation/yongyao_codec.h"
 #include "iotbox/config/app_config.h"
@@ -153,6 +154,23 @@ int main(int argc, char** argv) {
     ic.boxOpenModel = jsonStr(mj, "box_open_model_path");
     ic.brokenGlassModel = jsonStr(mj, "broken_glass_model_path");
 
+    // model.json 里的模型路径是按 config 目录写的相对路径（如 ../models/x.rknn）。
+    // 之前直接交给 RknnModel::load，按 cwd 解析，必须 cd config 才能跑；
+    // 这里统一按 model.json 自己所在的目录解析并转绝对路径，从任何 cwd 启动都对。
+    {
+        const fs::path modelDir = fs::path(modelPath).parent_path();
+        auto resolveModel = [&modelDir](std::string& p) {
+            if (p.empty()) return;
+            const fs::path q(p);
+            if (q.is_absolute()) return;
+            p = fs::absolute(modelDir / q).string();
+        };
+        resolveModel(ic.meterModel);
+        resolveModel(ic.pointerModel);
+        resolveModel(ic.boxOpenModel);
+        resolveModel(ic.brokenGlassModel);
+    }
+
     // —— 标定: 按 channelSn+presetSn 建“物理预置位 -> 业务点”表 ——
     JsonPtr cals = Json::parse(readText(calPath));
     if (!cals || !cals->isArray()) {
@@ -225,6 +243,10 @@ int main(int argc, char** argv) {
     }
 
     if (!standardDir.empty()) {
+        // 标准图根目录也绝对化: calibration 里的 standardImg 只是个 hash 文件名，
+        // 拼到相对路径上会跟着 cwd 漂。
+        if (fs::path(standardDir).is_relative())
+            standardDir = fs::absolute(standardDir).string();
         orch.setStandardRoot(standardDir);
         std::printf("[replay] standard image root: %s\n", standardDir.c_str());
     } else {
@@ -314,8 +336,8 @@ int main(int argc, char** argv) {
     orch.attachInspectionUnits(capPtrs, &inf);
 
     std::size_t reports = 0;
-    bus.subscribe("cmd/inspection", orch.inputQueue());
-    bus.subscribe("evt/inspection-report", [&](const Message& m) {
+    bus.subscribe(topics::kCmdInspection, orch.inputQueue());
+    bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) {
         ++reports;
         // base64 配图一条上百 KB: 默认打摘要(长度), IOTBOX_PRINT_REPORT=1 才转全文
         const std::string dump = m.payload.json ? m.payload.json->dump() : std::string("{}");
@@ -386,10 +408,15 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     Message cmd;
     cmd.type = MsgType::COMMAND;
-    cmd.payload.topic = "cmd/inspection";
+    cmd.payload.topic = topics::kCmdInspection;
     cmd.payload.json = makeJson(cmdJson);
     bus.publish(cmd);
-    const int waitMs = std::min(580000, 10000 + expected * 1000);
+    // 回放不 goto、不 dwell：单预置位 ≈1s（解码 + 推理 + 判定）；
+    // 固定 10s 给拆 Route/首条入队。封顶 580s 只是"别无限等"的兜底，DONE 会提前 break。
+    static constexpr int kPerPresetMs  = 1000;
+    static constexpr int kBatchFixedMs = 10000;
+    static constexpr int kWaitCapMs    = 580000;
+    const int waitMs = std::min(kWaitCapMs, kBatchFixedMs + expected * kPerPresetMs);
     for (int i = 0; i < waitMs / 100; ++i) {
         if (orch.phase() == InspPhase::DONE) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
