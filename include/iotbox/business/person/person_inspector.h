@@ -9,6 +9,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -46,8 +47,15 @@ public:
 
     bool load(const PersonInspectorConfig& cfg, std::string& err);
 
+    // —— 模型目录：给"每个摄像头只跑其中几个"用（channels[].models 写名字，这里解析成下标） ——
+    std::size_t modelCount() const;
+    const std::string& modelName(std::size_t i) const;
+    bool findModel(const std::string& name, std::size_t& index) const;   // 找不到返回 false
+
     // 各模型各自 resize 到自己的 input；框按调用方传入帧的尺寸映射回去。
-    bool recognize(const cv::Mat& bgr, std::vector<PersonDetection>& out);
+    // only 为空 = 跑全部；否则只跑给定下标（顺序无关，重复会重复跑）。
+    bool recognize(const cv::Mat& bgr, std::vector<PersonDetection>& out,
+                   const std::vector<std::size_t>& only = {});
 
 private:
     struct Impl;

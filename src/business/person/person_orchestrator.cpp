@@ -2,6 +2,7 @@
 
 #include "iotbox/core/json.h"
 #include "iotbox/core/logx.h"
+#include "iotbox/core/topics.h"
 #include "iotbox/driver/driver.h"
 #include "iotbox/presentation/presentation.h"
 #include "iotbox/vision/image_codec.h"
@@ -9,6 +10,7 @@
 #include <opencv2/imgcodecs.hpp>   // DEBUG_FRAME imread / NVR 字节 imdecode
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -123,6 +125,44 @@ bool PersonOrchestrator::open(const PersonOptions& o, std::string& err) {
     if (o.channels.empty()) { err = "channels 为空"; return false; }
     if (!inspector_.load(o.inspector, err)) return false;
 
+    // channels[].models -> 模型下标。空表 = 全部；写了但名字不存在就在装配期报错，
+    // 不等到现场跑起来才发现某一路少跑了一个模型。
+    chModels_.assign(o.channels.size(), std::vector<std::size_t>());
+    for (std::size_t i = 0; i < o.channels.size(); ++i) {
+        const PersonChannelCfg& ch = o.channels[i];
+
+        // 同一通道号配两遍 -> 一轮抓两次图、报两次，装配期就拦掉
+        for (std::size_t j = 0; j < i; ++j) {
+            if (o.channels[j].channel == ch.channel) {
+                err = "channels 里 channel=" + std::to_string(ch.channel) + " 重复";
+                return false;
+            }
+        }
+
+        if (ch.models.empty()) {
+            logx::info("person", "ch=%d models: all (%zu)", ch.channel,
+                       inspector_.modelCount());
+            continue;
+        }
+        std::string names;
+        for (const std::string& name : ch.models) {
+            std::size_t idx = 0;
+            if (!inspector_.findModel(name, idx)) {
+                err = "ch=" + std::to_string(ch.channel) +
+                      " 引用了未定义的模型 '" + name + "'";
+                return false;
+            }
+            // 同一个模型写两遍只会让它跑两遍、结果翻倍，去重
+            if (std::find(chModels_[i].begin(), chModels_[i].end(), idx) ==
+                chModels_[i].end()) {
+                chModels_[i].push_back(idx);
+            }
+            if (!names.empty()) names += ", ";
+            names += name;
+        }
+        logx::info("person", "ch=%d models: %s", ch.channel, names.c_str());
+    }
+
     nvrHttp_.reset(new CurlCliNvrHttpClient(o.nvrUser, o.nvrPass, 10));
     dev_.reset(new NvrDevice(4, o.framePoolBytes));
     dev_->setHttpClient(nvrHttp_.get());
@@ -141,7 +181,7 @@ bool PersonOrchestrator::open(const PersonOptions& o, std::string& err) {
 }
 
 void PersonOrchestrator::handleNow(Task& t) {
-    if (t.payload.topic != kRunTopic) return;
+    if (t.payload.topic != topics::kCmdPersonRun) return;
     // 一次任务 = 一次 run：边界清楚，跑完打一行收口（数量与耗时），
     // 内部不做 route/unit 分发——person 没有点位/预置位，抓图+推理就在这一拍里。
     const auto t0 = std::chrono::steady_clock::now();
@@ -157,7 +197,7 @@ void PersonOrchestrator::runOnce() {
     stopReq_.store(false);
     Task t;
     t.type = MsgType::COMMAND;
-    t.payload.topic = kRunTopic;      // 和队列里那条完全同一条路径，单测/联调不会绕过收口
+    t.payload.topic = topics::kCmdPersonRun;   // 和队列里那条完全同一条路径
     handleNow(t);
 }
 
@@ -216,7 +256,8 @@ void PersonOrchestrator::sendAlarms(const PersonChannelCfg& ch, const cv::Mat& b
 }
 
 void PersonOrchestrator::cycle() {
-    for (const PersonChannelCfg& ch : opt_.channels) {
+    for (std::size_t ci = 0; ci < opt_.channels.size(); ++ci) {
+        const PersonChannelCfg& ch = opt_.channels[ci];
         if (halted()) return;
 
         // 1) 取一帧 BGR（DEBUG_FRAME 短路 / NVR 抓图 / 池内解码 / 尺寸对齐）
@@ -229,10 +270,10 @@ void PersonOrchestrator::cycle() {
         }
         ++captures_;
 
-        // 2) 推理
+        // 2) 推理（只跑这一路配的模型；空表 = 全部）
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<PersonDetection> dets;
-        if (!inspector_.recognize(bgr, dets)) {
+        if (!inspector_.recognize(bgr, dets, chModels_[ci])) {
             logx::warn("person", "ch=%d inference failed", ch.channel);
             continue;
         }

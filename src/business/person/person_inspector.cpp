@@ -41,12 +41,34 @@ bool PersonInspector::load(const PersonInspectorConfig& cfg, std::string& err) {
     return true;
 }
 
-bool PersonInspector::recognize(const cv::Mat& bgr, std::vector<PersonDetection>& out) {
+std::size_t PersonInspector::modelCount() const { return impl_->cfg.models.size(); }
+
+const std::string& PersonInspector::modelName(std::size_t i) const {
+    static const std::string kEmpty;
+    return i < impl_->cfg.models.size() ? impl_->cfg.models[i].name : kEmpty;
+}
+
+bool PersonInspector::findModel(const std::string& name, std::size_t& index) const {
+    for (std::size_t i = 0; i < impl_->cfg.models.size(); ++i) {
+        if (impl_->cfg.models[i].name == name) { index = i; return true; }
+    }
+    return false;
+}
+
+bool PersonInspector::recognize(const cv::Mat& bgr, std::vector<PersonDetection>& out,
+                                const std::vector<std::size_t>& only) {
     out.clear();
     if (bgr.empty() || bgr.type() != CV_8UC3) return false;
 
+    // 只跑指定模型：only 里是 cfg.models 的下标（数量 2~3，线性查足够）
+    auto wanted = [&only](std::size_t i) {
+        return only.empty() ||
+               std::find(only.begin(), only.end(), i) != only.end();
+    };
+
     bool anyRun = false;
     for (std::size_t i = 0; i < impl_->models.size(); ++i) {
+        if (!wanted(i)) continue;
         const PersonModelSpec& spec = impl_->cfg.models[i];
         vision::RknnModel& m = *impl_->models[i];
         std::vector<vision::RawOutput> outs;

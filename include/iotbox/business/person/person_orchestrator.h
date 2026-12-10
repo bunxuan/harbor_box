@@ -35,6 +35,9 @@ class PresentationLayer;
 struct PersonChannelCfg {
     int         channel = 1;             // NVR 本地通道号
     std::string businessChannel;         // 上报用的 camera_channel（3402000000132...）
+    // 这个通道跑哪些模型，引用 models[].name；空 = 全部（老配置不写即维持原行为）。
+    // 写错名字在 open() 阶段就报错退出，不会静默少跑一个模型。
+    std::vector<std::string> models;
 };
 
 struct PersonOptions {
@@ -63,7 +66,8 @@ struct PersonAlarm {
 class PersonOrchestrator final : public WorkerUnitBase {
 public:
     static constexpr UnitId      kUnitId    = 120;
-    static constexpr const char* kRunTopic  = "cmd/person-run";   // 一次任务 = 一次 tick
+    // 入口主题: topics::kCmdPersonRun ("cmd/person-run")，一次任务 = 一次 tick。
+    // 不在类内再定义一份，避免同一个字符串两处真相。
 
     struct Stats {
         unsigned long cycles = 0;        // 完成的轮次
@@ -99,6 +103,9 @@ private:
     bool halted() const { return stopReq_.load(); }
 
     PersonOptions opt_;
+    // 与 opt_.channels 同序的模型下标表；某一项为空 = 该通道跑全部模型。
+    // 名字 -> 下标在 open() 里解析一次，cycle() 里不再比字符串。
+    std::vector<std::vector<std::size_t>> chModels_;
     std::unique_ptr<CurlCliNvrHttpClient> nvrHttp_;
     std::unique_ptr<NvrDevice>            dev_;
     PersonInspector                       inspector_;
