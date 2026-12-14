@@ -38,11 +38,13 @@ docs/             —— 架构设计文档 / 类交互设计 / 交互下钻设�
 
 ## 构建与运行
 
+> 完整版见 **[docs/运行手册.md](docs/运行手册.md)**：哪台机器能编出哪些目标、每个入口的完整命令行、MQTT 联调、板端部署、排障开关。下面是速查。
+
 ```bash
 # 本机（标准库即可，部分 target 需要板端 OpenCV/RKNN）
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/iotbox_config_dump config/config.json
+./build/iotbox_config_dump config/config.json     # 只验配置, 不起线程/不连设备
 
 # 生产巡检入口（板端，需 OpenCV + RKNN）
 ./build/iotbox_inspect config/config.json task.json       # 一次性：跑一单就退（现场排障）
@@ -53,6 +55,17 @@ cmake -B build -DIOTBOX_WITH_RKNN=ON -DIOTBOX_WITH_MQTT=ON
 
 # 实验室单通道入口：同一套 config.json，只跑一个本地通道、报告只打印
 ./build/iotbox_lab config/config.json task.json [--synthetic] [--rknn] [--channel N]
+
+# 人员业务入口（板端，需 OpenCV + RKNN）：常驻 / 跑 N 轮 / 只跑一轮
+./build/iotbox_person_main config/person_main.json
+./build/iotbox_person_main config/person_main.json --frames 10
+./build/iotbox_person_main config/person_main.json --once --dry-run
+
+# 离线回放真实图片（图片名须为 ch<通道SN>_preset<N>.jpg）
+./build/iotbox_replay --config config/config.json <imageDir>
+
+# ECC 单函数探针（有 OpenCV 就能编，Windows 不行）
+./build/iotbox_offset_probe std.jpg capture.jpg --json
 
 # 交叉编译到瑞芯微 aarch64（示例）
 cmake -B build-arm -DCMAKE_TOOLCHAIN_FILE=toolchain-aarch64.cmake -DCMAKE_CXX_FLAGS="-mcpu=cortex-a76 -O2"
