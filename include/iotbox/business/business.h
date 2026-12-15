@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -141,6 +142,18 @@ private:
 
     // 按 presetSn 取回本单元自己的点表: 事件里不再透传 points, 判定侧从这里取。
     static const ChannelPreset* findPreset(const ChannelRoute& route, int presetSn);
+
+    // 一条平台 task -> 一条路线(纯数据变形: 拼 taskId、映射通道、按 algo 从标定展开点位)。
+    //   nullopt = 这条 task 在当前标定下没有可跑的点, 由 beginBatch 跳过。
+    std::optional<ChannelRoute> buildRoute(Json& task);
+
+    // 新协议: "预置位 + 算法" -> 该位要转到的号、要判的点(都从标定表算, 不看报文点表)
+    static std::string standardImageOf(int localChannel, int sn,
+                                       const std::unordered_map<std::string, YyCalibration>& cals,
+                                       const std::string& root);
+    static std::vector<ChannelPoint> pointsOfPreset(int localChannel, int sn, unsigned mask,
+                                                    const std::string& presetName,
+                                                    const std::unordered_map<std::string, YyCalibration>& cals);
 
     std::vector<RouteContext>  routes_;     // 当前一批(一条命令可含多通道)
     std::string                batchId_;    // 当前任务号

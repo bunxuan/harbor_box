@@ -66,6 +66,7 @@ void InspectionOrchestrator::setCalibration(int channel, int busId, const YyCali
     YyCalibration c = cal;
     if (c.busId    == 0) c.busId    = busId;
     if (c.presetSn == 0) c.presetSn = busId;      // 标定未写设备侧号时按业务号兜底
+    c.localChannel = channel;                     // 新协议按"预置位+算法"展开点表时要按通道过滤
     calibrations_[std::to_string(channel) + ":" + std::to_string(busId)] = c;
 }
 

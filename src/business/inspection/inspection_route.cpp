@@ -10,6 +10,8 @@
 
 #include <chrono>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace iotbox {
 
@@ -21,7 +23,118 @@ static int jsonInt(const Json& v, int def = 0) {
     return static_cast<int>(v.asInt(def));
 }
 
+// 新协议: task 级 algo 串 -> 标定 type 位掩码(多个 algo 取并集)
+//   "bmwh,jsxs" = type8|type7。认不出的名字只告警, 不影响其它 algo;
+//   整条 task 一个都不认识时返回 0, 调用方据此不产生点位(避免拿错模型去判)。
+static unsigned algoMaskOf(Json t) {          // 取副本: Json 数组下标只有非 const 版
+    Json algos = t.at("algos");               // 副本: Json 数组下标只有非 const 版
+    unsigned mask = 0;
+    for (std::size_t i = 0; i < algos.size(); ++i) {
+        const std::string name = algos[i].asString("");
+        const unsigned m = InspectionJudge::algoTypeMask(name);
+        if (m == 0) {
+            logx::warn("orchestrator", "unknown algo \"%s\" (忽略)", name.c_str());
+            continue;
+        }
+        mask |= m;
+    }
+    return mask;
+}
+
 } // namespace
+
+// 一个物理预置位的标准图：同位的标定点共用一张，取第一个非空并补上根目录
+std::string InspectionOrchestrator::standardImageOf(
+        int localChannel, int sn,
+        const std::unordered_map<std::string, YyCalibration>& cals, const std::string& root) {
+    std::string img;
+    for (const auto& kv : cals) {
+        const YyCalibration& c = kv.second;
+        if (c.localChannel != localChannel || c.standardImg.empty()) continue;
+        const int csn = (c.presetSn > 0) ? c.presetSn : c.busId;
+        if (csn == sn) { img = c.standardImg; break; }
+    }
+    if (!img.empty() && !root.empty() && img.rfind(root, 0) != 0)
+        img = root + ((root.back() == '/') ? "" : "/") + img;
+    return img;
+}
+
+// 该位下要判的点：标定里 "通道+设备预置位" 命中、且 type 落在 algo 掩码内的那些
+std::vector<InspectionOrchestrator::ChannelPoint> InspectionOrchestrator::pointsOfPreset(
+        int localChannel, int sn, unsigned mask, const std::string& presetName,
+        const std::unordered_map<std::string, YyCalibration>& cals) {
+    std::vector<ChannelPoint> pts;
+    for (const auto& kv : cals) {
+        const YyCalibration& c = kv.second;
+        if (c.localChannel != localChannel || c.type <= 0) continue;
+        const int csn = (c.presetSn > 0) ? c.presetSn : c.busId;
+        if (csn != sn) continue;
+        if (!(mask & (1u << c.type))) continue;          // algo 之外的点不判(省一次无效上报)
+        ChannelPoint pt;
+        pt.busId = c.busId;
+        pt.name  = presetName;
+        pts.push_back(std::move(pt));
+    }
+    return pts;
+}
+
+// 一条平台 task -> 一条路线。只做数据变形, 不碰总线/时序/计数。
+//   nullopt: algo 全认不出, 或标定里没有该预置位的匹配点 —— 这条 task 不产生任何动作。
+std::optional<InspectionOrchestrator::ChannelRoute> InspectionOrchestrator::buildRoute(Json& t) {
+    ChannelRoute r;
+    const std::string chName   = t.at("cameraChannel").asString("");
+    const std::string taskName = t.at("taskName").asString("");
+    // 同一通道一次下发多条任务(现场实测就是两条)时, 只按"批次#通道"拼 id 会撞成一条,
+    //   第二条永远进不了 done -> 整批卡在 DETECTING。task_name 是平台侧任务号, 天然唯一。
+    r.taskId = batchId_ + "#" + chName;
+    if (!taskName.empty()) r.taskId += "#" + taskName;
+    r.taskName    = taskName;
+    r.sipId       = t.at("cameraSipId").asString("");
+    r.channel     = chName;
+    r.alarmUpload = t.at("alarmUpload").asString("");
+    auto cm = channelMap_.find(r.channel);
+    r.localChannel = (cm == channelMap_.end()) ? 1 : cm->second;   // camera.json 映射
+    r.presets.reserve(static_cast<std::size_t>(t.at("presetCount").asInt(0)));
+
+    // 任务只给"预置位 + 算法": 该位要判哪些点, 由标定按 通道 + 设备预置位 + type 展开。
+    // algo 全认不出时宁可不跑, 也不拿错的模型去判。
+    const unsigned mask = algoMaskOf(t);
+    if (mask == 0) {
+        logx::warn("orchestrator", "task %s: 没有可识别的 algo, 不产生巡检点", taskName.c_str());
+        return std::nullopt;
+    }
+
+    // 同一物理预置位只转台/抓图/ECC/推理一次, 其下的点各判定各上报
+    auto groupFor = [&r](int sn, const std::string& standardImg) -> ChannelPreset& {
+        for (auto& gp : r.presets) if (gp.presetSn == sn) return gp;
+        ChannelPreset np;
+        np.presetSn = sn;
+        np.standardImg = standardImg;
+        r.presets.push_back(std::move(np));
+        return r.presets.back();
+    };
+
+    Json& ps = t["presets"];
+    for (std::size_t k = 0; k < ps.size(); ++k) {
+        // 转台只看平台给的 preset_id: 设备预置位号就是它, 不经 busId 反查标定
+        const int sn = jsonInt(ps[k].at("presetId"), 0);
+        const std::string pname = ps[k].at("presetName").asString("预置位" + std::to_string(sn));
+
+        std::vector<ChannelPoint> pts = pointsOfPreset(r.localChannel, sn, mask, pname, calibrations_);
+        if (pts.empty()) {
+            logx::warn("orchestrator", "preset %d: 标定里没有 algo[%s] 对应的点 -> 跳过",
+                       sn, InspectionJudge::maskToString(mask).c_str());
+            continue;
+        }
+        ChannelPreset& grp = groupFor(sn, standardImageOf(r.localChannel, sn,
+                                                          calibrations_, standardRoot_));
+        for (auto& pt : pts) grp.points.push_back(std::move(pt));
+        r.pointTotal += pts.size();
+    }
+
+    if (r.presets.empty()) return std::nullopt;
+    return r;
+}
 
 void InspectionOrchestrator::beginBatch(Json& cmdJson) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
@@ -41,50 +154,10 @@ void InspectionOrchestrator::beginBatch(Json& cmdJson) {
 
     Json& tasks = cmdJson["tasks"];
     for (std::size_t i = 0; i < tasks.size(); ++i) {
-        Json& t = tasks[i];
+        auto built = buildRoute(tasks[i]);
+        if (!built) continue;                       // 该 task 在当前标定下没有可跑的点
         RouteContext st;
-        st.route.taskId     = batchId_ + "#" + t.at("cameraChannel").asString("");
-        st.route.taskName   = t.at("taskName").asString("");
-        st.route.sipId      = t.at("cameraSipId").asString("");
-        st.route.channel    = t.at("cameraChannel").asString("");
-        st.route.alarmUpload= t.at("alarmUpload").asString("");
-        auto cm = channelMap_.find(st.route.channel);
-        st.route.localChannel = (cm == channelMap_.end()) ? 1 : cm->second;   // camera.json 映射
-        st.route.presets.reserve(static_cast<std::size_t>(t.at("presetCount").asInt(0)));
-
-        Json& ps = t["presets"];
-        for (std::size_t k = 0; k < ps.size(); ++k) {
-            const int id   = jsonInt(ps[k].at("presetId"), 0);
-            const int bus  = jsonInt(ps[k].at("presetBusId"), id);
-            // 业务号 -> 设备侧预置位号: 标定表是唯一权威(busId != presetSn 时不至于转错位)
-            const auto it = calibrations_.find(std::to_string(st.route.localChannel) + ":" + std::to_string(bus));
-            const int presetSn = (it == calibrations_.end() || it->second.presetSn <= 0) ? bus : it->second.presetSn;
-            std::string standardImg;
-            if (it != calibrations_.end() && !standardRoot_.empty()) {
-                standardImg = it->second.standardImg;
-                if (!standardImg.empty()) {
-                    standardImg = standardRoot_ +
-                        ((standardRoot_.back() == '/') ? "" : "/") + standardImg;
-                }
-            }
-            // 按物理预设位归组: 同一 presetSn 只转台/抓图/ECC/推理一次, 其下的点各判定各上报。
-            ChannelPreset* grp = nullptr;
-            for (auto& gp : st.route.presets) if (gp.presetSn == presetSn) { grp = &gp; break; }
-            if (!grp) {
-                ChannelPreset np;
-                np.presetSn = presetSn;
-                np.standardImg = standardImg;      // 同一 presetSn 的 standardImg 恒相同(实测 71/71)
-                st.route.presets.push_back(std::move(np));
-                grp = &st.route.presets.back();
-            }
-            ChannelPoint pt;
-            pt.busId = bus;
-            pt.name  = ps[k].at("presetName").asString("预置位" + std::to_string(bus));
-            grp->points.push_back(std::move(pt));
-            ++st.route.pointTotal;
-        }
-
-        if (st.route.presets.empty()) continue;
+        st.route = std::move(*built);
         routes_.push_back(std::move(st));
     }
 

@@ -1,21 +1,22 @@
-// yongyao_codec.h — 永耀智能巡检平台协议编解码器（harbor_box 适配 · M1 协议接入）
+// yongyao_codec.h — 永耀智能巡检平台协议编解码器（现行新协议 · 2026-12 现场格式）
 //
-// 协议依据：py/yongyao-ptz-capture/docs/永耀项目协议与接口清单.md
-//           + 真实下发命令样例（永耀下发命令(1).json, task 54）
-//
-// ── 下行（永耀 → 盒子，MQTT /mengbian/intelligent/<sip>）────────────────────
+// ── 下行（永耀 → 盒子，MQTT /mengbian/intelligent/<camera_sip_id>）────────────
 //   payload = 一份完整 JSON 文档（MQTT 自带消息边界，无需行分帧）：
 //     {
-//       "event": "/polling_task_config",     // 事件类型
-//       "message_id": "...",
-//       "task_config": [                      // 按设备拆分的任务列表
-//         { "task_name": 54,
-//           "alarm_upload": "https://.../inspectionTour",   // 结果回传地址
-//           "camera_sip_id": "05741107011115434101",
+//       "event": "/polling_task_config",
+//       "message_id": 4230,
+//       "task_config": [                       // 同一通道可下发多条任务(不同 algo)
+//         { "task_name": 12483,
+//           "alarm_upload": "http://.../inspectionTour",   // 结果回传地址
+//           "camera_sip_id": "35020000001320000001",
 //           "camera_channel": "34020000001320000001",
-//           "preset_algo": [ { "preset_name":"预置位2", "preset_id":2, "preset_bus_id":2 }, ... ]
-//         }, ... ]
+//           "algo": "bmwh,jsxs",                            // 逗号串, 大小写不敏感
+//           "preset_algo": [ { "preset_name":"预置点 1", "preset_id":1, "preset_bus_id":null } ]
+//         } ]
 //     }
+//   关键约定：点表不在报文里。转台只看 preset_id（设备预置位号），
+//   该位下要判哪些点由 route 按 "prestId + algo" 从标定展开（见 inspection_route.cpp）。
+//
 //   归一映射（永耀蛇形 → 框架统一 Message）：
 //     /polling_task_config -> payload.topic = "cmd/inspection",  MsgType::COMMAND
 //     /polling_task_stop   -> payload.topic = "cmd/inspection-stop", MsgType::COMMAND
@@ -23,7 +24,10 @@
 //   归一后的 payload.json（L2 只认这个形状，不再感知永耀原始字段）：
 //     { "event", "message_id", "task_count",
 //       "tasks": [ { "taskName", "alarmUpload", "cameraSipId", "cameraChannel",
+//                    "algos": ["bmwh","jsxs"],
 //                    "presetCount", "presets": [ {"presetId","presetBusId","presetName"} ] } ] }
+//   algo 归一规则：逗号/分号串或数组都能吃，去空白转小写；null/缺失 -> 空数组。
+//   preset_bus_id 是历史字段，新协议恒为 null，归一成空串保留原样，不再参与选点。
 //
 // ── 上行（盒子 → 永耀，POST {alarm_upload}，token 头）────────────────────────
 //   权威依据 = 现役生产版 C:\JyB\pwo\inspection\smart_inspect_new.py 的 assemble_report
@@ -49,21 +53,25 @@
 
 namespace iotbox {
 
-class YongYaoCodec final : public IProtocolCodec {
+class YongYaoCodec : public IProtocolCodec {
 public:
-    explicit YongYaoCodec(ProtocolId p = ProtocolId::MQTT) : proto_(p) {}
-    ProtocolId protocol() const override { return proto_; }
-    int  feed(const ByteBuffer& chunk) override;
-    bool decode(Message& out) override;
-    bool encode(const Message& m, ByteBuffer& out) override;
-
     // 归一主题：值统一在 iotbox/core/topics.h，这里只是既有引用的别名
     // （新代码直接用 topics::kCmdInspection 等，不要再加第二份字面量）
     static constexpr const char* TOPIC_CMD_INSPECTION      = topics::kCmdInspection;
     static constexpr const char* TOPIC_CMD_INSPECTION_STOP = topics::kCmdInspectionStop;
     static constexpr const char* TOPIC_EVT_YONGYAO         = topics::kEvtYongyao;
     static constexpr const char* TOPIC_EVT_REPORT          = topics::kEvtInspectionReport;
+
+    explicit YongYaoCodec(ProtocolId p = ProtocolId::MQTT) : proto_(p) {}
+    ProtocolId protocol() const override { return proto_; }
+    int  feed(const ByteBuffer& chunk) override;
+    bool decode(Message& out) override;
+    bool encode(const Message& m, ByteBuffer& out) override;
+
 private:
+    // task_config[] -> tasks[] 的归一（只在这里认识永耀的蛇形字段名）
+    Json normalizeTasks(Json& taskConfig);
+
     ProtocolId  proto_;
     std::string buf_;              // 粘包缓冲
     std::size_t overflowDropped_ = 0;    // 超限报文丢弃数

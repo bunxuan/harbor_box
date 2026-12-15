@@ -71,13 +71,67 @@ std::string InspectionJudge::convertReadResultDesc(const std::string& tag, float
 
 const char* InspectionJudge::alarmTypeOf(int type) {
     switch (type) {
-        case 1:  return "MeterPointerValue";   // 仪表读数
+        case 1:  return "MeterPointerValue";   // 仪表读数（新协议里也叫 MeterReading）
         case 2:  return "SwitchValue";         // 开关状态
         case 3:  return "ButtonLightStatus";   // 按钮/指示灯
         case 4:  return "DoorOpen";            // 箱门打开
         case 5:  return "GlassBroken";         // 门窗破碎
+        case 6:  return "OilLeakage";          // 渗漏油
+        case 7:  return "MetalCorrosion";      // 金属锈蚀
+        case 8:  return "SurfaceOilStain";     // 部件表面油污
+        case 9:  return "InsulatorBreakage";   // 绝缘子破裂
         default: return "";
     }
+}
+
+// 缺陷类(6..9)的中文文案；1..5 的文案在 convertReadResult 里按类别给，不走这里
+static const char* defectNameOf(int type) {
+    switch (type) {
+        case 6:  return "渗漏油";
+        case 7:  return "金属锈蚀";
+        case 8:  return "部件表面油污";
+        case 9:  return "绝缘子破裂";
+        default: return "";
+    }
+}
+
+// —— algo 名 → 标定 type 位掩码 ——
+// 一张表涵盖三种写法: 新英文名 / 旧英文名 / 旧拼音缩写。平台侧改名只改这里。
+// 注意 kybzt 暂按"绝缘子破裂"理解, 待平台确认后修正即可(不影响其它名字)。
+struct AlgoEntry { const char* name; int type; };
+static const AlgoEntry kAlgoTable[] = {
+    {"meterreading",        1},
+    {"meterpointervalue",   1},   // 旧名
+    {"switchvalue",         2},
+    {"buttonlightstatus",   3},
+    {"dooropen",            4},
+    {"glassbroken",         5},
+    {"oilleakage",          6},
+    {"metalcorrosion",      7},
+    {"jsxs",                7},   // 金属锈蚀(拼音缩写)
+    {"surfaceoilstain",     8},
+    {"bmwh",                8},   // 表面污秽/油污(拼音缩写)
+    {"insulatorbreakage",   9},
+    {"kybzt",               9},   // 待确认
+};
+
+unsigned InspectionJudge::algoTypeMask(const std::string& algo) {
+    if (algo.empty()) return 0;
+    if (algo == "snapshot" || algo == "all") return kAlgoAll;   // 只截图/全跑
+    for (const auto& e : kAlgoTable)
+        if (algo == e.name) return 1u << e.type;
+    return 0;
+}
+
+std::string InspectionJudge::maskToString(unsigned mask) {
+    if (mask == kAlgoAll) return "all";
+    std::string s;
+    for (int t = 1; t <= 31; ++t) {
+        if (!(mask & (1u << t))) continue;
+        if (!s.empty()) s += ",";
+        s += alarmTypeOf(t);
+    }
+    return s.empty() ? "none" : s;
 }
 
 float InspectionJudge::centerDist(float sx1, float sy1, float sx2, float sy2,
@@ -125,6 +179,26 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
             }
         r.matched    = true;
         r.alarmValue = broken ? "检测到门窗破碎" : "未检测到门窗破碎";
+        r.alarmDesc  = r.alarmValue;
+        return r;
+    }
+
+    // —— type 6..9 缺陷类：按"有无同名类别检出"直判 ——
+    //   模型侧把类别名起成 alarm_type 同名(如 "MetalCorrosion")即可直接命中；
+    //   没有对应模型时识别结果为空, 判为"未检测到", 不误报。
+    if (cal.type >= 6 && cal.type <= 9) {
+        const std::string want = alarmTypeOf(cal.type);
+        bool hit = false;
+        for (const auto& rec : recognitions) {
+            if (rec.cls != want) continue;
+            hit = true;
+            r.hasBox = true;
+            r.bx1 = rec.x1; r.by1 = rec.y1; r.bx2 = rec.x2; r.by2 = rec.y2;
+            break;
+        }
+        const std::string what = defectNameOf(cal.type);
+        r.matched    = true;
+        r.alarmValue = (hit ? "检测到" : "未检测到") + what;
         r.alarmDesc  = r.alarmValue;
         return r;
     }

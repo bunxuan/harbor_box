@@ -45,7 +45,7 @@ public:
     }
 };
 
-// 构造永耀下发命令 JSON。
+// 构造永耀下发命令 JSON（现行新协议形状：task 级 algo 逗号串 + preset_bus_id=null）。
 //   chCount > 0: 复刻真实命令形状(通道数截断, 预置位数量取真实值 157/155/53)——协议测试用;
 //   chCount == 0: 单通道任务, 预置位编号 from..to —— 执行单元测试用。
 static std::string makeCommand(const char* msgId, int chCount, int from, int to) {
@@ -62,12 +62,13 @@ static std::string makeCommand(const char* msgId, int chCount, int from, int to)
             t["alarm_upload"] = Json("https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour");
             t["camera_sip_id"] = Json("05741107011115434101");
             t["camera_channel"] = Json(chans[i]);
+            t["algo"] = Json("MeterPointerValue,SwitchValue,DoorOpen,GlassBroken");
             Json pa = Json::array();
             for (int k = 0; k < counts[i]; ++k) {
                 Json p = Json::object();
                 p["preset_name"] = Json("预置位" + std::to_string(k + 2));
                 p["preset_id"] = Json(k + 2);
-                p["preset_bus_id"] = Json(k + 2);
+                p["preset_bus_id"] = Json();          // 新协议恒为 null
                 pa.push_back(p);
             }
             t["preset_algo"] = pa;
@@ -79,12 +80,13 @@ static std::string makeCommand(const char* msgId, int chCount, int from, int to)
         t["alarm_upload"] = Json("https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour");
         t["camera_sip_id"] = Json("05741107011115434101");
         t["camera_channel"] = Json(chans[0]);
+        t["algo"] = Json("MeterPointerValue,SwitchValue,DoorOpen,GlassBroken");
         Json pa = Json::array();
         for (int sn = from; sn <= to; ++sn) {
             Json p = Json::object();
             p["preset_name"] = Json("预置位" + std::to_string(sn));
             p["preset_id"] = Json(sn);
-            p["preset_bus_id"] = Json(sn);
+            p["preset_bus_id"] = Json();
             pa.push_back(p);
         }
         t["preset_algo"] = pa;
@@ -123,6 +125,10 @@ int main() {
         check(ps[0].at("presetName").asString("") == "预置位2" &&
               ps[0].at("presetId").asInt() == 2,
               "T1.6 first preset fields correct");
+        Json& algos = t0["algos"];
+        check(algos.size() == 4 && algos[0].asString("") == "meterpointervalue" &&
+              ps[0].at("presetBusId").asString("x") == "",
+              "T1.8 algo string split+lowercased, preset_bus_id null -> empty");
         check(!codec.decode(m), "T1.7 buffer drained (no residual frame)");
     }
 
@@ -360,7 +366,8 @@ int main() {
         layer.injectInbound(ProtocolId::MQTT, 1, cmdRaw);
         std::this_thread::sleep_for(800ms);
         const std::size_t round1 = orch.reportCount();
-        check(orch.processedCount() == 4 && round1 == 4, "T6.1 full run: 4/5 judged and reported (p4 abandoned)");
+        check(orch.processedCount() == 4 && round1 == 4,
+              "T6.1 full run: 4/4 calibrated presets judged and reported (p4 has no calibration -> not routed)");
 
         // 第二轮: 中途停止
         cmdRaw = toBytes(makeCommand("t6-stop", 0, 2, 6));
@@ -397,8 +404,8 @@ int main() {
         codec.feed(toBytes(makeCommand("54", 0, 2, 2)));
         check(codec.decode(m) && (*m.payload.json)["message_id"].asString("") == "54",
               "T7.1 numeric message_id normalized to string");
-        check((*m.payload.json)["tasks"][0]["presets"][0]["presetBusId"].asString("") == "2",
-              "T7.2 preset_bus_id normalized to string (protocol says String)");
+        check((*m.payload.json)["tasks"][0]["presets"][0]["presetBusId"].asString("x") == "",
+              "T7.2 preset_bus_id null -> empty string (new protocol always null)");
 
         // 7.3 坏帧不递归: 一个坏对象 + 一条合法命令, 一次 decode 应跳过坏帧拿到命令
         codec.feed(toBytes("{bad}"));

@@ -117,7 +117,6 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         const std::string name = pts[k].name;   // beginBatch 已兜底成 "预置位<bus>"
 
         auto it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(bus));
-        if (it == calibrations_.end()) it = calibrations_.find(std::to_string(ch) + ":" + std::to_string(sn));
         if (it == calibrations_.end()) {
             logx::warn("", "[preset %d/bus %d] recognized but no calibration -> skipped", sn, bus);
             ++st->skipped;

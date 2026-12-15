@@ -26,13 +26,16 @@ namespace iotbox {
 
 // —— 标定信息（对应永耀侧 calibration.json 的一条记录）——
 struct YyCalibration {
-    int   type = 0;                 // 1 仪表 / 2 开关 / 3 按钮灯 / 4 箱门 / 5 门窗
+    // 1 仪表 / 2 开关 / 3 按钮灯 / 4 箱门 / 5 门窗破碎(直判)
+    // 6 渗漏油 / 7 金属锈蚀 / 8 部件表面油污 / 9 绝缘子破裂(均为直判类)
+    int   type = 0;
     float x1 = 0, y1 = 0, x2 = 0, y2 = 0;   // 标定框（像素）
     float range = 0;                // 仪表量程
     std::string replaceText;        // 结果替换表 "tag:文本;tag2:文本2"
     std::string standardImg;        // 标准图标签（偏移对齐用）
     int   presetSn = 0;             // 本地真实预置位号
     int   busId = 0;                // 业务预置位 ID
+    int   localChannel = 0;         // 本地通道（新协议按"预置位+算法"选点时要按通道过滤）
 };
 
 // —— 一次识别输出（对应 Python 版 instrument.predict 的结果）——
@@ -70,6 +73,14 @@ public:
                                              const std::string& replaceText);
     // 标定类型 → 永耀 alarm_type
     static const char* alarmTypeOf(int type);
+
+    // —— 新协议: 平台用 algo 名选算法, 不传 busId ——
+    //   algo 名(小写) → 标定 type 位掩码(bit n 对应 type n)。返回 0 表示不认识。
+    //   "snapshot"/"all" → kAlgoAll(不过滤)。别名(旧拼音写法)在同一张表里。
+    static constexpr unsigned kAlgoAll = 0xFFFFFFFFu;
+    static unsigned algoTypeMask(const std::string& algo);
+    // 位掩码 → 可读名字，仅用于日志
+    static std::string maskToString(unsigned mask);
 
 private:
     static float centerDist(float sx1, float sy1, float sx2, float sy2,

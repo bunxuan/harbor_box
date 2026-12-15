@@ -1,0 +1,36 @@
+主题: /mengbian/intelligent/35020000001320000001, 
+内容: 
+{
+    "event": "/polling_task_config",
+    "task_config": [
+        {
+            "task_name": 12483,
+            "alarm_upload": "http://192.168.1.2:6060/cableapi/bgd_interface/dataTrans/inspectionTour",
+            "camera_sip_id": "35020000001320000001",
+            "preset_algo": [
+                {
+                    "preset_name": "预置点 1",
+                    "preset_id": 1,
+                    "preset_bus_id": null
+                }
+            ],
+            "camera_channel": "34020000001320000001",
+            "algo": "bmwh,jsxs"
+        },
+        {
+            "task_name": 12484,
+            "alarm_upload": "http://192.168.1.2:6060/cableapi/bgd_interface/dataTrans/inspectionTour",
+            "camera_sip_id": "35020000001320000001",
+            "preset_algo": [
+                {
+                    "preset_name": "预置点 1",
+                    "preset_id": 1,
+                    "preset_bus_id": null
+                }
+            ],
+            "camera_channel": "34020000001320000001",
+            "algo": "MeterPointerValue,kybzt"
+        }
+    ],
+    "message_id": 4230
+}

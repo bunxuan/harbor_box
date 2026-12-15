@@ -1,6 +1,8 @@
 // yongyao_codec.cpp — 永耀协议编解码实现：下行命令归一 / 上行报告编码
 #include "iotbox/presentation/yongyao_codec.h"
 
+#include <cctype>
+
 namespace iotbox {
 
 // 标量取值：task_name 等字段永耀侧可能发数字(54)也可能发字符串，统一收敛为字符串
@@ -11,7 +13,7 @@ static std::string scalar(const Json& v) {
         default:                 return v.asString("");
     }
 }
-// 数字/字符串统一取整数(busId 协议文档写 String, 真实样例是 Number, 两边都要吃)
+// 数字/字符串统一取整数(preset_id 协议文档写 String, 真实样例是 Number, 两边都要吃)
 static int scalarInt(const Json& v, int def = 0) {
     switch (v.type()) {
         case Json::Type::NUMBER: return static_cast<int>(v.asInt());
@@ -19,6 +21,46 @@ static int scalarInt(const Json& v, int def = 0) {
             try { return std::stoi(v.asString("")); } catch (...) { return def; }
         default: return def;
     }
+}
+
+// 一个 algo 名归一：去首尾空白 + 全部转小写（对照表只存小写）
+static std::string normAlgo(std::string s) {
+    std::size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    std::string out;
+    out.reserve(e - b);
+    for (std::size_t i = b; i < e; ++i)
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+    return out;
+}
+
+// "a,b;c" -> ["a","b","c"]；空段丢弃
+static void splitAppend(const std::string& s, Json& arr) {
+    std::size_t start = 0;
+    while (start <= s.size()) {
+        const std::size_t p = s.find_first_of(",;", start);
+        const std::string piece = s.substr(start, p == std::string::npos ? std::string::npos : p - start);
+        const std::string name = normAlgo(piece);
+        if (!name.empty()) arr.push_back(Json(name));
+        if (p == std::string::npos) break;
+        start = p + 1;
+    }
+}
+
+// algo 字段四种形态都要吃: "a,b" / ["a","b"] / null / 缺失
+// 入参取非 const 引用: Json 的数组下标只有非 const 版
+static Json parseAlgos(Json& v) {
+    Json arr = Json::array();
+    if (v.isArray()) {
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            const std::string name = normAlgo(v[i].asString(""));
+            if (!name.empty()) arr.push_back(Json(name));
+        }
+    } else if (v.type() == Json::Type::STRING) {
+        splitAppend(v.asString(""), arr);
+    }
+    return arr;
 }
 
 // ==================================================================
@@ -93,40 +135,8 @@ bool YongYaoCodec::decode(Message& out) {
         n["event"]      = Json(ev);
         n["message_id"] = Json(scalar(j.at("message_id")));   // 数字型 message_id 也要收敛
 
-        Json tasks = Json::array();
         Json& tc = j["task_config"];               // 存在即取数组, 缺失则升格为对象(isArray 判掉)
-        if (tc.isArray()) {
-            for (std::size_t i = 0; i < tc.size(); ++i) {
-                Json& t = tc[i];                   // 一条子任务 = 一个设备通道
-                const std::string upload  = t.at("alarm_upload").asString("");
-                const std::string channel = t.at("camera_channel").asString("");
-                if (upload.empty() || channel.empty()) {   // 缺上报地址/通道 -> 该条任务不可执行, 拒收
-                    ++rejectedTasks_;
-                    continue;
-                }
-                Json task = Json::object();
-                task["taskName"]      = Json(scalar(t.at("task_name")));
-                task["alarmUpload"]   = Json(upload);
-                task["cameraSipId"]   = Json(t.at("camera_sip_id").asString(""));
-                task["cameraChannel"] = Json(channel);
-
-                Json presets = Json::array();
-                Json& pa = t["preset_algo"];
-                if (pa.isArray()) {
-                    for (std::size_t k = 0; k < pa.size(); ++k) {
-                        Json& src = pa[k];         // 预置位 + 要跑的算法
-                        Json p = Json::object();
-                        p["presetId"]    = Json(scalarInt(src.at("preset_id")));   // 整数
-                        p["presetBusId"] = Json(scalar(src.at("preset_bus_id")));  // 统一字符串
-                        p["presetName"]  = Json(src.at("preset_name").asString(""));
-                        presets.push_back(p);
-                    }
-                }
-                task["presetCount"] = Json(static_cast<std::int64_t>(presets.size()));
-                task["presets"]     = presets;
-                tasks.push_back(task);
-            }
-        }
+        Json tasks = normalizeTasks(tc);
         n["task_count"] = Json(static_cast<std::int64_t>(tasks.size()));
         n["tasks"]      = tasks;
         out.payload.json = makeJson(std::move(n));
@@ -139,6 +149,47 @@ bool YongYaoCodec::decode(Message& out) {
         out.payload.json  = root;
         return true;
     }   // for(;;)
+}
+
+// —— task_config[] -> tasks[]：蛇形字段 -> 框架驼峰，algo 串 -> algos[] ——
+//   点表不在这里: 报文只给"预置位 + 算法"，具体点位由 route 从标定展开。
+Json YongYaoCodec::normalizeTasks(Json& taskConfig) {
+    Json tasks = Json::array();
+    Json& tc = taskConfig;
+    if (!tc.isArray()) return tasks;              // 缺失/非数组 -> 空任务表
+    for (std::size_t i = 0; i < tc.size(); ++i) {
+        Json& t = tc[i];                          // 一条子任务 = 一个设备通道 + 一组算法
+        const std::string upload  = t.at("alarm_upload").asString("");
+        const std::string channel = t.at("camera_channel").asString("");
+        if (upload.empty() || channel.empty()) {  // 缺上报地址/通道 -> 该条任务不可执行, 拒收
+            ++rejectedTasks_;
+            continue;
+        }
+        Json task = Json::object();
+        task["taskName"]      = Json(scalar(t.at("task_name")));
+        task["alarmUpload"]   = Json(upload);
+        task["cameraSipId"]   = Json(t.at("camera_sip_id").asString(""));
+        task["cameraChannel"] = Json(channel);
+        Json algo = t.at("algo");                 // 取副本: Json 数组下标只有非 const 版
+        task["algos"]         = parseAlgos(algo); // ["bmwh","jsxs"]
+
+        Json presets = Json::array();
+        Json& pa = t["preset_algo"];
+        if (pa.isArray()) {
+            for (std::size_t k = 0; k < pa.size(); ++k) {
+                Json& src = pa[k];                // 预置位
+                Json p = Json::object();
+                p["presetId"]    = Json(scalarInt(src.at("preset_id")));   // 整数: 转台就用它
+                p["presetBusId"] = Json(scalar(src.at("preset_bus_id")));  // null -> "": 历史字段
+                p["presetName"]  = Json(src.at("preset_name").asString(""));
+                presets.push_back(p);
+            }
+        }
+        task["presetCount"] = Json(static_cast<std::int64_t>(presets.size()));
+        task["presets"]     = presets;
+        tasks.push_back(task);
+    }
+    return tasks;
 }
 
 bool YongYaoCodec::encode(const Message& m, ByteBuffer& out) {

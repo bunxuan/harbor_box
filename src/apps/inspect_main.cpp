@@ -128,6 +128,7 @@ int main(int argc, char** argv) {
     layer.init(cfg.configJson, &bus, &auth);
     layer.setReportToken(cfg.token);
     layer.trustInbound(ProtocolId::MQTT, cfg.mqttTopic);
+    // 下行只一套协议(2026-12 现场新格式)，不再按配置切版本
     layer.codecs().add(std::make_shared<YongYaoCodec>());
 
     CurlCliHttpClient curlHttp(10);

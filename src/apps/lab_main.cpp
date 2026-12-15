@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
     a.inf->start();
     a.orch.start();
 
-    // —— 任务：永耀原始 payload -> YongYaoCodec ——
+    // —— 任务：永耀原始 payload -> YongYaoCodec（新协议） ——
     const std::string taskText = readFile(taskPath);
     if (taskText.empty()) {
         logx::warn("", "[lab] bad task: %s", taskPath.c_str());
@@ -134,6 +134,12 @@ int main(int argc, char** argv) {
         Json& tasks = (*cmd.payload.json)["tasks"];
         for (std::size_t i = 0; i < tasks.size(); ++i) {
             expected += static_cast<int>(tasks[i]["presets"].size());
+            // 归一结果的现场速查：一条 task 一行，v2 才会带 algos
+            logx::info("lab", "task %s ch=%s algo=%s presets=%d",
+                       tasks[i]["taskName"].dump().c_str(),
+                       tasks[i]["cameraChannel"].dump().c_str(),
+                       tasks[i].has("algos") ? tasks[i]["algos"].dump().c_str() : "-",
+                       static_cast<int>(tasks[i]["presets"].size()));
         }
     }
     const int waitMs = std::min(
