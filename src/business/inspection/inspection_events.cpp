@@ -10,6 +10,7 @@
 #include "iotbox/core/topics.h"
 
 #include <chrono>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,25 @@ void InspectionOrchestrator::onCaptured(Task& t) {
                    sn, static_cast<int>(p.at("attempts").asInt()),
                    static_cast<double>(p.at("clarity").asNumber()), nPts);
         st->skipped += nPts;
+        markDone(routeId);
+        return;
+    }
+
+    // —— 整组都是截图点(algo 只有 Snapshot): 不推理, 抓完这一帧直接上报 ——
+    //   判据看整组而不是单点: 组里只要有一个真算法点, 还是得走一次推理,
+    //   截图点届时在 onRecognized 里被跳过判定即可。
+    bool allSnapshot = !grp->points.empty();
+    for (const auto& pt : grp->points) {
+        if (!pt.snapshotOnly) { allSnapshot = false; break; }
+    }
+    if (allSnapshot) {
+        std::string plainB64;
+        if (imageEncoder_ && fh && framePool_)
+            imageEncoder_->encode(fh, *framePool_, false, 0.f, 0.f, 0.f, 0.f,
+                                  std::string(), plainB64);
+        uploadSnapshotFrame(fh, st->route.localChannel, sn, st->route);   // 一张图 = 一次上传
+        for (const auto& pt : grp->points) emitSnapshotPoint(*st, sn, pt, plainB64);
+        if (fh && framePool_) framePool_->release(fh);
         markDone(routeId);
         return;
     }
@@ -112,7 +132,25 @@ void InspectionOrchestrator::onRecognized(Task& t) {
     // 配图缓存: 未命中的点共用同一张"无框整帧", 只编一次 JPEG(命中点各自画框)
     std::string plainB64;
     bool plainDone = false;
+    auto plainImage = [&]() -> const std::string& {
+        if (!plainDone) {
+            plainDone = true;
+            if (imageEncoder_ && fh && framePool_)
+                imageEncoder_->encode(fh, *framePool_, false, 0.f, 0.f, 0.f, 0.f,
+                                      std::string(), plainB64);
+        }
+        return plainB64;
+    };
+
+    bool uploaded = false;      // 同一预置位只传一张图(混合 algo 时截图点也只一个)
     for (std::size_t k = 0; k < pts.size(); ++k) {
+        // 截图点: 本组还有别的算法点, 推理照跑了一次, 但这一条不判定, 直接挂整帧原图。
+        if (pts[k].snapshotOnly) {
+            if (!uploaded) { uploaded = true; uploadSnapshotFrame(fh, ch, sn, st->route); }
+            emitSnapshotPoint(*st, sn, pts[k], plainImage());
+            continue;
+        }
+
         const int bus = pts[k].busId;
         const std::string name = pts[k].name;   // beginBatch 已兜底成 "预置位<bus>"
 
@@ -133,12 +171,7 @@ void InspectionOrchestrator::onRecognized(Task& t) {
                 imageEncoder_->encode(fh, *framePool_, true, r.bx1, r.by1, r.bx2, r.by2,
                                       r.alarmDesc, imgB64);
             } else {
-                if (!plainDone) {
-                    plainDone = true;
-                    imageEncoder_->encode(fh, *framePool_, false, 0.f, 0.f, 0.f, 0.f,
-                                          std::string(), plainB64);
-                }
-                imgB64 = plainB64;
+                imgB64 = plainImage();
             }
         }
 
@@ -169,6 +202,90 @@ void InspectionOrchestrator::onRecognized(Task& t) {
 
     releaseFrame();                                    // 该预置位所有业务点判完, 帧归池
     markDone(routeId);
+}
+
+// 上传整帧 JPEG：图片走 multipart 的 image 字段，通道号/预置位号走表单字段。
+//   采集时间取帧自己的 tsMs(设备抓图时刻)，不是上报时刻。
+//   失败只记日志：传图是旁路，不该把一次成功的巡检变成失败。
+void InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
+                                                 const ChannelRoute& route) {
+    if (!uploader_ || !framePool_ || !fh) return;
+    if (route.imageUpload.empty()) return;               // 没有出口就不发
+    FrameMeta fm;
+    if (!framePool_->getMeta(fh, fm) || fm.bytesUsed == 0) return;
+    const void* p = framePool_->map(fh);
+    if (!p) return;
+
+    const std::time_t sec = static_cast<std::time_t>(fm.tsMs / 1000);
+    std::tm tmv{};
+#ifdef _WIN32
+    localtime_s(&tmv, &sec);
+#else
+    localtime_r(&sec, &tmv);
+#endif
+    char ts[32] = {0};
+    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+
+    ImageUploadRequest req;
+    req.jpeg        = static_cast<const std::uint8_t*>(p);
+    req.len         = fm.bytesUsed;
+    req.channel     = std::to_string(channel);
+    req.presetSn    = presetSn;
+    req.captureTime = ts;
+    req.url         = route.imageUpload;
+    req.kind        = route.uploadKind;
+    req.resultText  = route.resultText;
+    const int code = uploader_->upload(req);
+    const char* what = (route.uploadKind == ImageUploadKind::SILENT) ? "silent" : "snapshot";
+    if (code >= 200 && code < 300) {
+        logx::info("", "[preset %d] %s uploaded (ch=%d, %u bytes) http=%d",
+                   presetSn, what, channel, fm.bytesUsed, code);
+    } else {
+        logx::warn("", "[preset %d] %s upload FAILED http=%d (ch=%d, %u bytes)",
+                   presetSn, what, code, channel, fm.bytesUsed);
+    }
+}
+
+// 截图点的上报：没有标定、没有识别，只把这一帧原图挂上去。
+//   报告字段与普通点同形，alarm_type 用 "Snapshot" 让平台能区分"这是图、不是结论"。
+void InspectionOrchestrator::emitSnapshotPoint(RouteContext& st, int sn,
+                                               const ChannelPoint& pt,
+                                               const std::string& plainB64) {
+    YyJudgeResult r;
+    r.matched    = true;      // 抓图失败在 onCaptured 已按 skipped 计, 走到这里就是拍到了
+    r.alarmType  = "Snapshot";
+    r.alarmValue = "";
+    r.alarmDesc  = "";
+
+    ++st.judged;
+    ++processedCount_;
+
+    // 采集线(/snapshot_task_config)只传图, 不发判定报告：
+    //   这条线本来就没有结论可报, 硬发一条 alarm_type=Snapshot 只会让平台当成未知类型。
+    if (st.route.silentSnapshot) {
+        logx::info("", "[preset %d] snapshot -> uploaded (%zu/%zu)",
+                   sn, st.judged, st.route.pointTotal);
+        return;
+    }
+
+    ++reportCount_;
+
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    JsonPtr rep = assembleYyReport(st.route.taskName, st.route.sipId, st.route.channel,
+                                   pt.name, sn, pt.busId, 0,
+                                   static_cast<int>(st.judged),
+                                   static_cast<int>(st.route.pointTotal), r, nowMs, plainB64);
+    Message ev;
+    ev.type = MsgType::EVENT;
+    ev.origin = ProtocolId::MQTT;
+    ev.payload.topic = topics::kEvtInspectionReport;
+    ev.payload.json = rep;
+    ev.egressUrl   = st.route.alarmUpload;
+    ev.egressToken = reportToken_;
+    if (bus_) bus_->publish(ev);
+    logx::info("", "[preset %d] snapshot -> reported (%zu/%zu) img=%zuB",
+               sn, st.judged, st.route.pointTotal, plainB64.size());
 }
 
 } // namespace iotbox

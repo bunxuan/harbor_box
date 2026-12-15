@@ -118,6 +118,8 @@ bool loadAppConfig(const std::string& configPath, AppConfig& out, std::string& e
     out.nvrUsername   = jsonString(main, "nvr_username");
     out.nvrPassword   = jsonString(main, "nvr_password");
     out.notifyUrl     = jsonString(main, "notify_url");
+    out.snapshotUploadUrl = jsonString(main, "snapshot_upload_url");
+    out.silentUploadUrl   = jsonString(main, "silent_upload_url");
     out.captureWidth  = jsonInt(main, "nvr_capture_width", 960);
     out.captureHeight = jsonInt(main, "nvr_capture_height", 540);
     out.dwellMs       = jsonInt(main, "dwell_ms", 10000);

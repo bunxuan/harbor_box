@@ -1,7 +1,9 @@
 // yongyao_codec.h — 永耀智能巡检平台协议编解码器（现行新协议 · 2026-12 现场格式）
 //
 // ── 下行（永耀 → 盒子，MQTT /mengbian/intelligent/<camera_sip_id>）────────────
-//   payload = 一份完整 JSON 文档（MQTT 自带消息边界，无需行分帧）：
+//   payload = 一份完整 JSON 文档（MQTT 自带消息边界，无需行分帧）。
+//
+//   ① 巡检任务 /polling_task_config（会判定、会发报告）：
 //     {
 //       "event": "/polling_task_config",
 //       "message_id": 4230,
@@ -14,13 +16,29 @@
 //           "preset_algo": [ { "preset_name":"预置点 1", "preset_id":1, "preset_bus_id":null } ]
 //         } ]
 //     }
+//
+//   ② 图片采集 /snapshot_task_config（不判定、只抓图上传）：
+//     {
+//       "event": "/snapshot_task_config",
+//       "message_id": 4301,
+//       "task_config": [
+//         { "task_name": 12483,
+//           "camera_sip_id": "35020000001320000001",
+//           "camera_channel": "34020000001320000001",
+//           "upload_url": "http://192.168.31.112:8080/api/detection/inspection/upload",
+//           "preset_list": [ { "preset_name":"预置点 1", "preset_id":1 } ]   // 无 algo/busId
+//         } ]
+//     }
+//
 //   关键约定：点表不在报文里。转台只看 preset_id（设备预置位号），
-//   该位下要判哪些点由 route 按 "prestId + algo" 从标定展开（见 inspection_route.cpp）。
+//   该位下要判哪些点由 route 按 "presetId + algo" 从标定展开（见 inspection_route.cpp）。
+//   采集任务没有 algo 概念，每个预置位就是一个截图点。
 //
 //   归一映射（永耀蛇形 → 框架统一 Message）：
-//     /polling_task_config -> payload.topic = "cmd/inspection",  MsgType::COMMAND
-//     /polling_task_stop   -> payload.topic = "cmd/inspection-stop", MsgType::COMMAND
-//     其他               -> payload.topic = "evt/yongyao", MsgType::EVENT（透传给 L2 观察）
+//     /polling_task_config  -> payload.topic = "cmd/inspection",  MsgType::COMMAND
+//     /polling_task_stop    -> payload.topic = "cmd/inspection-stop", MsgType::COMMAND
+//     /snapshot_task_config -> payload.topic = "cmd/snapshot",    MsgType::COMMAND
+//     其他                  -> payload.topic = "evt/yongyao", MsgType::EVENT（透传给 L2 观察）
 //   归一后的 payload.json（L2 只认这个形状，不再感知永耀原始字段）：
 //     { "event", "message_id", "task_count",
 //       "tasks": [ { "taskName", "alarmUpload", "cameraSipId", "cameraChannel",
@@ -59,6 +77,8 @@ public:
     // （新代码直接用 topics::kCmdInspection 等，不要再加第二份字面量）
     static constexpr const char* TOPIC_CMD_INSPECTION      = topics::kCmdInspection;
     static constexpr const char* TOPIC_CMD_INSPECTION_STOP = topics::kCmdInspectionStop;
+    static constexpr const char* TOPIC_CMD_SNAPSHOT        = topics::kCmdSnapshot;
+    static constexpr const char* TOPIC_CMD_SILENT          = topics::kCmdSilent;
     static constexpr const char* TOPIC_EVT_YONGYAO         = topics::kEvtYongyao;
     static constexpr const char* TOPIC_EVT_REPORT          = topics::kEvtInspectionReport;
 
@@ -71,6 +91,8 @@ public:
 private:
     // task_config[] -> tasks[] 的归一（只在这里认识永耀的蛇形字段名）
     Json normalizeTasks(Json& taskConfig);
+    // 采集任务：字段更少，也不拼 algos、不认 busId
+    Json normalizeSnapshotTasks(Json& taskConfig);
 
     ProtocolId  proto_;
     std::string buf_;              // 粘包缓冲

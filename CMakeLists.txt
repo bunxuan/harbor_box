@@ -61,6 +61,14 @@ endif()
 add_executable(iotbox_lab src/apps/lab_main.cpp src/apps/inspection_assembly.cpp)
 target_link_libraries(iotbox_lab PRIVATE iotbox)
 
+# 实验室快照命令：按预置位逐个转向 + 抓图（Snapshot），不推理/不上报。
+# 只碰设备层，所以不链 iotbox_vision/iotbox_rknn，Windows 上也能直接跑。
+add_executable(iotbox_shots src/apps/preset_shots.cpp)
+target_link_libraries(iotbox_shots PRIVATE iotbox)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    target_link_libraries(iotbox_shots PRIVATE stdc++fs)
+endif()
+
 # 统一 JSON 配置装载自检（不启动设备/线程）
 add_executable(iotbox_config_dump src/apps/config_dump.cpp)
 target_link_libraries(iotbox_config_dump PRIVATE iotbox)

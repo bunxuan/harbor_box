@@ -96,6 +96,13 @@ public:
     void setChannelMap(const std::string& businessChannel, int localChannel);  // camera.json 映射
     void setReportToken(const std::string& t) { reportToken_ = t; }
     void setImageEncoder(IReportImageEncoder* e) { imageEncoder_ = e; }        // 报告配图(可空)
+    // Snapshot 抓图上传(可空: 空则只出报告不传图)
+    void setImageUploader(IImageUploader* u) { uploader_ = u; }
+    // 两个上传口的默认地址(config.json)；任务里的 upload_url 优先
+    void setUploadDefaults(const std::string& inspectionUrl, const std::string& silentUrl) {
+        snapshotUploadUrl_ = inspectionUrl;
+        silentUploadUrl_   = silentUrl;
+    }
     void requestStop();                                   // cmd/inspection-stop 直通置位(低延迟)
     std::size_t reportCount()    const { return reportCount_; }
     std::size_t processedCount() const { return processedCount_; }
@@ -108,6 +115,11 @@ private:
     // —— 巡检任务: Route 驱动(一次投整条路线, 采图单元按 waypoint 顺序执行) ——
     //   采图不再"一步一乒乓": 编排者投一条 Route 即返回, 事件只用于判定/计数/上报。
     void beginBatch(Json& cmdJson);                       // 把 tasks[] 折成 N 条 ChannelRoute 并下发
+    // 图片采集(与巡检并列的一条线): 每个预置位产出一个截图点, 不查标定、不推理、不出报告。
+    //   忙时直接丢弃(每天一次的例行采集, 抢不过正在跑的巡检, 明天还有)。
+    void beginSnapshotBatch(Json& cmdJson);
+    // 静默检测采集: 与图片采集同一条执行路径, 只是上传接口多 result_text。
+    void beginSilentBatch(Json& cmdJson);
     bool dispatchRoute(ChannelRoute& r);                  // 按 localChannel 投给对应采图单元
     void onCaptured(Task& t);                             // 收到帧 -> 投推理; 失败则计 skipped
     void onRecognized(Task& t);                           // 收到识别 -> 判定 -> 上报 -> 计数
@@ -120,6 +132,9 @@ private:
     struct ChannelPoint {
         int         busId = 0;      // 业务侧ID(标定表 key / 上报归账)
         std::string name;           // 业务点名(报告用)
+        // 截图点: 平台 algo 里带 Snapshot 时由 route 直接产出, 不查标定、不推理,
+        //   抓完图即上报(报告只带整帧原图)。与普通点可并存于同一预置位。
+        bool        snapshotOnly = false;
     };
     struct ChannelPreset {
         int         presetSn = 0;   // 设备侧预置位号(goto 用)
@@ -132,6 +147,12 @@ private:
         int         localChannel = 1;
         std::vector<ChannelPreset> presets;
         std::size_t pointTotal = 0; // 本通道业务点总数(上报 success/total 的分母)
+        // —— 图片采集专用(/snapshot_task_config) ——
+        std::string imageUpload;    // 图片出口 URL; 空 = 回落到 config 的 snapshot_upload_url
+        bool        silentSnapshot = false;  // true = 只传图, 不出判定报告(采集线)
+        // 上传接口形态: INSPECTION = /inspection/upload, SILENT = /silent/upload(多 result_text)
+        ImageUploadKind uploadKind = ImageUploadKind::INSPECTION;
+        std::string resultText;     // SILENT 必填; 采集阶段先填占位值
     };
     struct RouteContext {
         ChannelRoute route;
@@ -142,6 +163,22 @@ private:
 
     // 按 presetSn 取回本单元自己的点表: 事件里不再透传 points, 判定侧从这里取。
     static const ChannelPreset* findPreset(const ChannelRoute& route, int presetSn);
+
+    // 截图点(ChannelPoint::snapshotOnly)的上报收口: 不判定、不出框, 只挂整帧原图。
+    //   plainB64 由调用方编一次后共用(同一预置位多个点不重复编码)。
+    void emitSnapshotPoint(RouteContext& st, int sn, const ChannelPoint& pt,
+                           const std::string& plainB64);
+
+    // 把一个预置位的整帧 JPEG 传到检测服务(Snapshot/静默检测专用); 无 uploader 时是空操作。
+    // 失败只记日志: 传图不参与判定, 也不该让巡检结果变成失败。
+    // 出口地址/接口形态/result_text 都取自路线(任务级优先, 已回落成 config 默认)。
+    void uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
+                             const ChannelRoute& route);
+
+    // 图片采集/静默检测共用的批次构建: 一个预置位 = 一个截图点。
+    //   defaultUrl 是 config 里的默认出口，任务自带的 upload_url 优先。
+    void beginCaptureBatch(Json& cmdJson, ImageUploadKind kind,
+                           const std::string& defaultUrl, const char* tag);
 
     // 一条平台 task -> 一条路线(纯数据变形: 拼 taskId、映射通道、按 algo 从标定展开点位)。
     //   nullopt = 这条 task 在当前标定下没有可跑的点, 由 beginBatch 跳过。
@@ -167,6 +204,9 @@ private:
     FrameBlockPool* framePool_ = nullptr;  // 帧池(从推理单元取, 仅用于释放陈旧帧)
     InspectionJudge judge_;                // 判定: 距离匹配/直判/读数换算(无状态纯函数)
     IReportImageEncoder* imageEncoder_ = nullptr;   // 报告配图: 空则 image 回落占位串
+    IImageUploader*      uploader_ = nullptr;       // Snapshot 抓图上传: 空则只出报告不传图
+    std::string          snapshotUploadUrl_;        // 采集默认出口(任务 upload_url 优先)
+    std::string          silentUploadUrl_;          // 静默检测默认出口
     std::unordered_map<std::string, YyCalibration> calibrations_;   // 标定表: key="本地通道:busId"
     std::map<std::string, int> channelMap_;                          // 业务通道 -> 本地通道
     std::string                standardRoot_;                        // standardImg 标签根目录

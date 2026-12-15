@@ -76,8 +76,12 @@ public:
 
     // —— 新协议: 平台用 algo 名选算法, 不传 busId ——
     //   algo 名(小写) → 标定 type 位掩码(bit n 对应 type n)。返回 0 表示不认识。
-    //   "snapshot"/"all" → kAlgoAll(不过滤)。别名(旧拼音写法)在同一张表里。
-    static constexpr unsigned kAlgoAll = 0xFFFFFFFFu;
+    //   "snapshot" → kAlgoSnapshot(只截图上抛, 不判标定点); "all" → kAlgoAll(不过滤)。
+    //   别名(旧拼音写法)在同一张表里。
+    static constexpr unsigned kAlgoAll      = 0xFFFFFFFFu;
+    // 截图位: type 只用到 1..9, 取高位不冲突。带这一位的 route 不查标定表,
+    //   直接为该预置位产出一个"截图点"(ChannelPoint::snapshotOnly), 抓完图即上报。
+    static constexpr unsigned kAlgoSnapshot = 1u << 30;
     static unsigned algoTypeMask(const std::string& algo);
     // 位掩码 → 可读名字，仅用于日志
     static std::string maskToString(unsigned mask);

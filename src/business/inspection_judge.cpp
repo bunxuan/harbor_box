@@ -117,7 +117,9 @@ static const AlgoEntry kAlgoTable[] = {
 
 unsigned InspectionJudge::algoTypeMask(const std::string& algo) {
     if (algo.empty()) return 0;
-    if (algo == "snapshot" || algo == "all") return kAlgoAll;   // 只截图/全跑
+    // 截图不查标定: 单独一位, 由 route 展开成"截图点", 抓完图直接上报, 不进推理。
+    if (algo == "snapshot") return kAlgoSnapshot;
+    if (algo == "all")      return kAlgoAll;                    // 全类型都判(调试用)
     for (const auto& e : kAlgoTable)
         if (algo == e.name) return 1u << e.type;
     return 0;
@@ -126,7 +128,9 @@ unsigned InspectionJudge::algoTypeMask(const std::string& algo) {
 std::string InspectionJudge::maskToString(unsigned mask) {
     if (mask == kAlgoAll) return "all";
     std::string s;
+    if (mask & kAlgoSnapshot) s = "snapshot";
     for (int t = 1; t <= 31; ++t) {
+        if (t == 30) continue;                                  // bit30 是截图位, 不是 type
         if (!(mask & (1u << t))) continue;
         if (!s.empty()) s += ",";
         s += alarmTypeOf(t);

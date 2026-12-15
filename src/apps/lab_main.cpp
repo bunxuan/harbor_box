@@ -95,6 +95,8 @@ int main(int argc, char** argv) {
 
     // 报告只打印；报告出口是入口自己的事，不进装配
     a.bus.subscribe(topics::kCmdInspection, a.orch.inputQueue());
+    a.bus.subscribe(topics::kCmdSnapshot,   a.orch.inputQueue());   // 图片采集任务
+    a.bus.subscribe(topics::kCmdSilent,     a.orch.inputQueue());   // 静默检测采集
     a.bus.subscribe(topics::kCmdInspectionStop, [&a](const Message&) { a.orch.requestStop(); });
     a.bus.subscribe(topics::kEvtInspectionReport, [](const Message& m) {
         logx::info("lab report", "%s", m.payload.json ? m.payload.json->dump().c_str() : "{}");
@@ -166,5 +168,6 @@ int main(int argc, char** argv) {
     for (auto& c : a.caps) c->stop();
     a.inf->stop();
     if (a.cam) a.cam->close();
-    return a.orch.reportCount() > 0 ? 0 : 7;
+    // 成功判据: 出过报告(巡检) 或 至少完成一个点(图片采集没有报告, reports 恒为 0)
+    return (a.orch.reportCount() > 0 || a.orch.processedCount() > 0) ? 0 : 7;
 }

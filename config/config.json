@@ -11,6 +11,8 @@
   "nvr_capture_width": 960,
   "nvr_capture_height": 540,
   "notify_url": "https://10.200.200.72:8403/bgd_interface/dataTrans/inspectionTour",
+  "snapshot_upload_url": "http://192.168.31.112:8080/api/detection/inspection/upload",
+  "silent_upload_url": "http://192.168.31.112:8080/api/detection/silent/upload",
   "dwell_ms": 10000,
   "max_retries": 3,
   "clarity_threshold": 120,

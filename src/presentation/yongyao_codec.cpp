@@ -143,6 +143,23 @@ bool YongYaoCodec::decode(Message& out) {
         return true;
     }
 
+    // —— 采集类: /snapshot_task_config(图片归档) 与 /silent_task_config(静默检测) ——
+    //   两者报文同形, 差别只在运行期走哪个上传接口(/silent/upload 多一个 result_text)。
+    //   这里只归字段, 不判定、不查标定。
+    if (ev == "/snapshot_task_config" || ev == "/silent_task_config") {
+        const bool silent = (ev == "/silent_task_config");
+        out.payload.topic = silent ? TOPIC_CMD_SILENT : TOPIC_CMD_SNAPSHOT;
+        Json n = Json::object();
+        n["event"]      = Json(ev);
+        n["message_id"] = Json(scalar(j.at("message_id")));
+        Json& tc = j["task_config"];
+        Json tasks = normalizeSnapshotTasks(tc);
+        n["task_count"] = Json(static_cast<std::int64_t>(tasks.size()));
+        n["tasks"]      = tasks;
+        out.payload.json = makeJson(std::move(n));
+        return true;
+    }
+
         // —— 未知事件: 透传给 L2 观察(统计/打印), 不静默丢弃 ——
         out.type          = MsgType::EVENT;
         out.payload.topic = TOPIC_EVT_YONGYAO;
@@ -182,6 +199,45 @@ Json YongYaoCodec::normalizeTasks(Json& taskConfig) {
                 p["presetId"]    = Json(scalarInt(src.at("preset_id")));   // 整数: 转台就用它
                 p["presetBusId"] = Json(scalar(src.at("preset_bus_id")));  // null -> "": 历史字段
                 p["presetName"]  = Json(src.at("preset_name").asString(""));
+                presets.push_back(p);
+            }
+        }
+        task["presetCount"] = Json(static_cast<std::int64_t>(presets.size()));
+        task["presets"]     = presets;
+        tasks.push_back(task);
+    }
+    return tasks;
+}
+
+// —— task_config[] -> tasks[]：采集任务的归一（字段比巡检少得多） ——
+//   没有 algo / alarm_upload / preset_bus_id：这条线的产物是"图 + 通道 + 预置位号"。
+//   upload_url 缺失时保留空串，运行期回落到 config.json 的 snapshot_upload_url。
+Json YongYaoCodec::normalizeSnapshotTasks(Json& taskConfig) {
+    Json tasks = Json::array();
+    Json& tc = taskConfig;
+    if (!tc.isArray()) return tasks;
+    for (std::size_t i = 0; i < tc.size(); ++i) {
+        Json& t = tc[i];
+        const std::string channel = t.at("camera_channel").asString("");
+        if (channel.empty()) {                    // 没有通道号就不知道传给谁，整条拒收
+            ++rejectedTasks_;
+            continue;
+        }
+        Json task = Json::object();
+        task["taskName"]      = Json(scalar(t.at("task_name")));
+        task["cameraSipId"]   = Json(t.at("camera_sip_id").asString(""));
+        task["cameraChannel"] = Json(channel);
+        task["uploadUrl"]     = Json(t.at("upload_url").asString(""));
+        task["resultText"]    = Json(t.at("result_text").asString(""));  // 仅静默检测用
+
+        Json presets = Json::array();
+        Json& pl = t["preset_list"];
+        if (pl.isArray()) {
+            for (std::size_t k = 0; k < pl.size(); ++k) {
+                Json& src = pl[k];
+                Json p = Json::object();
+                p["presetId"]   = Json(scalarInt(src.at("preset_id")));
+                p["presetName"] = Json(src.at("preset_name").asString(""));
                 presets.push_back(p);
             }
         }

@@ -270,6 +270,44 @@ private:
 };
 
 // ————————————————————————————————————————————————
+//  预置位图片上传：抓到图就传一张（multipart/form-data）。
+//  两个接口字段不同，用 kind 区分：
+//    INSPECTION  /api/detection/inspection/upload —— 只要图 + 通道 + 预置位（图片归档）
+//    SILENT      /api/detection/silent/upload     —— 还要 result_text(服务端校验非空)
+//  与报告不同路：报告是"判定结论"走 alarm_upload，这里是"图 + 点位"入库。
+//  失败只记日志，不影响本次巡检的判定与报告。
+// ————————————————————————————————————————————————
+enum class ImageUploadKind { INSPECTION, SILENT };
+
+struct ImageUploadRequest {
+    const std::uint8_t* jpeg = nullptr;     // 整帧 JPEG 原始字节
+    std::size_t         len  = 0;
+    std::string         channel;            // 通道号
+    int                 presetSn = 0;       // 设备预置位号(>0)
+    std::string         captureTime;        // "YYYY-MM-DD HH:MM:SS"，空则由服务端取
+    std::string         url;                // 完整地址；空 = 没有出口，直接返回 0
+    ImageUploadKind     kind = ImageUploadKind::INSPECTION;
+    std::string         resultText;         // SILENT 必填：服务端不接受空串
+    double              confidence = 0.0;   // SILENT 可选
+};
+
+class IImageUploader {
+public:
+    virtual ~IImageUploader() = default;
+    // 返回 HTTP 状态码，0 = 未发出/失败。
+    virtual int upload(const ImageUploadRequest& req) = 0;
+};
+
+// 生产实现：写临时 .jpg 后用 curl -F 传；地址由调用方每次给（任务级可覆盖）。
+class CurlCliImageUploader final : public IImageUploader {
+public:
+    explicit CurlCliImageUploader(int timeoutSec = 10) : timeoutSec_(timeoutSec) {}
+    int upload(const ImageUploadRequest& req) override;
+private:
+    int timeoutSec_ = 10;
+};
+
+// ————————————————————————————————————————————————
 //  统一消息总线: L1 与 L2 之间唯一通道(归一 Message 的发布/订阅)。
 //
 //  只有一条投递路径: publish 遍历订阅表快照、逐个调回调。

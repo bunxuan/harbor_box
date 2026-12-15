@@ -252,6 +252,16 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
     inf->init(rt);
     inf->attach(&cam->pool(), inspector, &orch);
     orch.attachInspectionUnits(capPtrs, inf.get());
+
+    // —— 9) 抓图上传（配了任一地址才建；全空 = 只出报告不传图） ——
+    //    一个执行器两个出口：任务没带 upload_url 时按接口形态回落下面两个默认地址。
+    if (!cfg.snapshotUploadUrl.empty() || !cfg.silentUploadUrl.empty()) {
+        uploader.reset(new CurlCliImageUploader());
+        orch.setImageUploader(uploader.get());
+        orch.setUploadDefaults(cfg.snapshotUploadUrl, cfg.silentUploadUrl);
+        logx::info("", "[assembly] image upload: inspection=%s silent=%s",
+                   cfg.snapshotUploadUrl.c_str(), cfg.silentUploadUrl.c_str());
+    }
     return true;
 }
 

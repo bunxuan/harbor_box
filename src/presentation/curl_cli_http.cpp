@@ -109,4 +109,80 @@ int CurlCliHttpClient::post(const std::string& url, const std::string& token,
     return code;
 }
 
+// 图片上传：multipart/form-data，image 走文件、其余走普通表单字段。
+//   - 图片先落临时文件：命令行只传路径，避免把二进制拼进 shell；
+//   - 显式 ;type=image/jpeg，不依赖临时文件扩展名；
+//   - 免鉴权，不带头字段（接口文档明确无需 token）；
+//   - SILENT 多传 result_text（服务端校验非空）与 confidence。
+int CurlCliImageUploader::upload(const ImageUploadRequest& req) {
+    if (req.url.empty() || !req.jpeg || req.len == 0) return 0;
+    if (req.kind == ImageUploadKind::SILENT && req.resultText.empty()) return 0;  // 服务端必拒
+
+#ifdef _WIN32
+    char tmpDir[MAX_PATH];
+    char tmpFile[MAX_PATH];
+    if (!GetTempPathA(MAX_PATH, tmpDir) ||
+        !GetTempFileNameA(tmpDir, "iotboximg", 0, tmpFile)) {
+        return 0;
+    }
+    const std::string tmpBase = tmpFile;
+#else
+    char tmpl[] = "/tmp/iotbox_img_XXXXXX";
+    const int fd = mkstemp(tmpl);
+    if (fd < 0) return 0;
+    close(fd);
+    const std::string tmpBase = tmpl;
+#endif
+    // 带 .jpg 后缀：服务端常按文件名判类型，光靠 part 的 Content-Type 不够稳。
+    std::remove(tmpBase.c_str());
+    const std::string tempPath = tmpBase + ".jpg";
+    {
+        std::ofstream f(tempPath, std::ios::binary);
+        if (!f) { std::remove(tempPath.c_str()); return 0; }
+        f.write(reinterpret_cast<const char*>(req.jpeg), static_cast<std::streamsize>(req.len));
+        if (!f) { std::remove(tempPath.c_str()); return 0; }
+    }
+
+#ifdef _WIN32
+    const std::string nullOut = "NUL";
+#else
+    const std::string nullOut = "/dev/null";
+#endif
+
+    char conf[32];
+    std::snprintf(conf, sizeof(conf), "%.2f", req.confidence);
+
+    std::string cmd = "curl --silent --show-error --insecure --max-time " +
+                      std::to_string(timeoutSec_) + " --output " + shellQuote(nullOut) +
+                      " --write-out \"%{http_code}\"" +
+                      " -F " + shellQuote("image=@" + tempPath + ";type=image/jpeg") +
+                      " -F " + shellQuote("channel=" + req.channel) +
+                      " -F " + shellQuote("preset_sn=" + std::to_string(req.presetSn));
+    if (!req.captureTime.empty())
+        cmd += " -F " + shellQuote("capture_time=" + req.captureTime);
+    if (req.kind == ImageUploadKind::SILENT) {
+        cmd += " -F " + shellQuote("result_text=" + req.resultText);
+        cmd += " -F " + shellQuote(std::string("confidence=") + conf);
+    }
+    cmd += " " + shellQuote(req.url);
+
+#ifdef _WIN32
+    FILE* p = _popen(cmd.c_str(), "r");
+#else
+    FILE* p = popen(cmd.c_str(), "r");
+#endif
+    int code = 0;
+    if (p) {
+        char line[32] = {0};
+        if (std::fgets(line, sizeof(line), p)) code = std::atoi(line);
+#ifdef _WIN32
+        _pclose(p);
+#else
+        pclose(p);
+#endif
+    }
+    std::remove(tempPath.c_str());
+    return code;
+}
+
 } // namespace iotbox

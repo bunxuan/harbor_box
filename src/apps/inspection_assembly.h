@@ -49,6 +49,7 @@ public:
     std::unique_ptr<NvrDevice>             nvrOwned;
     NvrDevice*                             cam = nullptr;
     std::unique_ptr<CurlCliNvrHttpClient>  nvrHttp;
+    std::unique_ptr<CurlCliImageUploader>  uploader;   // Snapshot 抓图上传(未配地址时为空)
     DeviceManager                          devices;
     DeviceControlService                   control;
     // 运行时/编排

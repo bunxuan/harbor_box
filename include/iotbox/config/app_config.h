@@ -60,6 +60,10 @@ struct AppConfig {
     std::string nvrUsername;
     std::string nvrPassword;
     std::string notifyUrl;
+    // Snapshot 抓图上传地址（空 = 不上传）：POST multipart，字段 image/channel/preset_sn/capture_time
+    std::string snapshotUploadUrl;
+    // 静默检测上传地址（同上，接口多一个 result_text）
+    std::string silentUploadUrl;
     std::string mqttTopic;          // /mengbian/intelligent/<sip>
     // 日志落盘(可选): 空 = 只控制台; 相对路径按 config 目录解析
     std::string logFile;
