@@ -66,7 +66,7 @@ void InspectionOrchestrator::onCaptured(Task& t) {
         if (imageEncoder_ && fh && framePool_)
             imageEncoder_->encode(fh, *framePool_, false, 0.f, 0.f, 0.f, 0.f,
                                   std::string(), plainB64);
-        uploadSnapshotFrame(fh, st->route.localChannel, sn, st->route);   // 一张图 = 一次上传
+        uploadSnapshotFrame(fh, st->route.localChannel, sn, st->route.imageUpload);   // 一张图 = 一次上传
         for (const auto& pt : grp->points) emitSnapshotPoint(*st, sn, pt, plainB64);
         if (fh && framePool_) framePool_->release(fh);
         markDone(routeId);
@@ -146,7 +146,7 @@ void InspectionOrchestrator::onRecognized(Task& t) {
     for (std::size_t k = 0; k < pts.size(); ++k) {
         // 截图点: 本组还有别的算法点, 推理照跑了一次, 但这一条不判定, 直接挂整帧原图。
         if (pts[k].snapshotOnly) {
-            if (!uploaded) { uploaded = true; uploadSnapshotFrame(fh, ch, sn, st->route); }
+            if (!uploaded) { uploaded = true; uploadSnapshotFrame(fh, ch, sn, st->route.imageUpload); }
             emitSnapshotPoint(*st, sn, pts[k], plainImage());
             continue;
         }
@@ -163,10 +163,20 @@ void InspectionOrchestrator::onRecognized(Task& t) {
         const YyJudgeResult r = judge_.judge(recs, it->second,
                                              static_cast<float>(dx), static_cast<float>(dy));
 
+        // —— 静默检测双阈值分流（两个条件各自独立判断，都取 >=）——
+        //   未检出/未匹配(detected=false): 不参与阈值，照旧上报永耀（“未检测到/未匹配”结论不能丢，否则平台会少点）；
+        //   检出(detected=true, confidence=命中框 score):
+        //     >= 高阈值: 照常上报永耀(alarm_upload)，同时 >= 低阈值也会传给我们自己的 silent 服务；
+        //     [低阈值, 高阈值): 只传 silent 服务(/silent/upload，带图+result_text+confidence)；
+        //     < 低阈值: 两边都不发，直接丢弃。
+        const bool toPlatform = !r.detected || (r.confidence >= confidenceHigh_);
+        const bool toOurs     = r.detected && (r.confidence >= confidenceLow_);
+
         // —— 报告配图(同 Python: 整帧标注图, 不是 ROI 切片) ——
         //   命中: 画命中框 + 判决文案; 未命中: 整帧原图(Python assemble_failure_report 同口径)
+        //   只有真的要上报永耀时才需要编 base64 图。
         std::string imgB64;
-        if (imageEncoder_ && fh && framePool_) {
+        if (toPlatform && imageEncoder_ && fh && framePool_) {
             if (r.hasBox) {
                 imageEncoder_->encode(fh, *framePool_, true, r.bx1, r.by1, r.bx2, r.by2,
                                       r.alarmDesc, imgB64);
@@ -177,44 +187,58 @@ void InspectionOrchestrator::onRecognized(Task& t) {
 
         ++st->judged;
         ++processedCount_;
-        ++reportCount_;
 
-        // —— 上报: 归一报告 -> 总线 -> 装配根直通转 egress(带任务级 URL/token) ——
-        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        JsonPtr rep = assembleYyReport(st->route.taskName, st->route.sipId, st->route.channel,
-                                       name, sn, bus, it->second.type,
-                                       static_cast<int>(st->judged),
-                                       static_cast<int>(st->route.pointTotal), r, nowMs,
-                                       imgB64);
-        Message ev;
-        ev.type = MsgType::EVENT;
-        ev.origin = ProtocolId::MQTT;
-        ev.payload.topic = topics::kEvtInspectionReport;
-        ev.payload.json = rep;
-        ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
-        ev.egressToken = reportToken_;
-        if (bus_) bus_->publish(ev);
-        logx::info("", "[preset %d/bus %d] judged: %s -> reported (%zu/%zu) img=%zuB",
-                   sn, bus, r.alarmType.c_str(),
-                   st->judged, st->route.pointTotal, imgB64.size());
+        if (toPlatform) {
+            ++reportCount_;
+            // —— 上报: 归一报告 -> 总线 -> 装配根直通转 egress(带任务级 URL/token) ——
+            const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            JsonPtr rep = assembleYyReport(st->route.taskName, st->route.sipId, st->route.channel,
+                                           name, sn, bus, it->second.type,
+                                           static_cast<int>(st->judged),
+                                           static_cast<int>(st->route.pointTotal), r, nowMs,
+                                           imgB64);
+            Message ev;
+            ev.type = MsgType::EVENT;
+            ev.origin = ProtocolId::MQTT;
+            ev.payload.topic = topics::kEvtInspectionReport;
+            ev.payload.json = rep;
+            ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
+            ev.egressToken = reportToken_;
+            if (bus_) bus_->publish(ev);
+            logx::info("", "[preset %d/bus %d] judged: %s conf=%.2f -> reported (%zu/%zu) img=%zuB",
+                       sn, bus, r.alarmType.c_str(), static_cast<double>(r.confidence),
+                       st->judged, st->route.pointTotal, imgB64.size());
+        }
+
+        if (toOurs) {
+            // result_text: 文案优先，退回读数，再退回 alarm_type（服务端不接受空串）
+            const std::string text = !r.alarmDesc.empty() ? r.alarmDesc
+                                   : (!r.alarmValue.empty() ? r.alarmValue : r.alarmType);
+            uploadSilentResult(fh, ch, sn, text, r.confidence);
+        }
+
+        if (!toPlatform && !toOurs) {
+            logx::info("", "[preset %d/bus %d] judged: %s conf=%.2f < low(%.2f) -> dropped",
+                       sn, bus, r.alarmType.c_str(), static_cast<double>(r.confidence),
+                       static_cast<double>(confidenceLow_));
+        }
     }
 
     releaseFrame();                                    // 该预置位所有业务点判完, 帧归池
     markDone(routeId);
 }
 
-// 上传整帧 JPEG：图片走 multipart 的 image 字段，通道号/预置位号走表单字段。
+namespace {
+// 取帧的 JPEG 字节与抓图时刻，构好一份上传请求的公共字段；失败返回 false。
 //   采集时间取帧自己的 tsMs(设备抓图时刻)，不是上报时刻。
-//   失败只记日志：传图是旁路，不该把一次成功的巡检变成失败。
-void InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
-                                                 const ChannelRoute& route) {
-    if (!uploader_ || !framePool_ || !fh) return;
-    if (route.imageUpload.empty()) return;               // 没有出口就不发
+bool prepareFrameUpload(FrameBlockPool* pool, const FrameHandle& fh, int channel, int presetSn,
+                        ImageUploadRequest& req) {
+    if (!pool || !fh) return false;
     FrameMeta fm;
-    if (!framePool_->getMeta(fh, fm) || fm.bytesUsed == 0) return;
-    const void* p = framePool_->map(fh);
-    if (!p) return;
+    if (!pool->getMeta(fh, fm) || fm.bytesUsed == 0) return false;
+    const void* p = pool->map(fh);
+    if (!p) return false;
 
     const std::time_t sec = static_cast<std::time_t>(fm.tsMs / 1000);
     std::tm tmv{};
@@ -226,23 +250,53 @@ void InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int chan
     char ts[32] = {0};
     std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
 
-    ImageUploadRequest req;
     req.jpeg        = static_cast<const std::uint8_t*>(p);
     req.len         = fm.bytesUsed;
     req.channel     = std::to_string(channel);
     req.presetSn    = presetSn;
     req.captureTime = ts;
-    req.url         = route.imageUpload;
-    req.kind        = route.uploadKind;
-    req.resultText  = route.resultText;
+    return true;
+}
+} // namespace
+
+// 上传整帧 JPEG 到巡检图片归档(inspection/upload)：图片走 multipart 的 image 字段。
+//   失败只记日志：传图是旁路，不该把一次成功的巡检变成失败。
+void InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
+                                                 const std::string& url) {
+    if (!uploader_ || url.empty()) return;               // 没有出口就不发
+    ImageUploadRequest req;
+    if (!prepareFrameUpload(framePool_, fh, channel, presetSn, req)) return;
+    req.url  = url;
+    req.kind = ImageUploadKind::INSPECTION;
     const int code = uploader_->upload(req);
-    const char* what = (route.uploadKind == ImageUploadKind::SILENT) ? "silent" : "snapshot";
     if (code >= 200 && code < 300) {
-        logx::info("", "[preset %d] %s uploaded (ch=%d, %u bytes) http=%d",
-                   presetSn, what, channel, fm.bytesUsed, code);
+        logx::info("", "[preset %d] snapshot uploaded (ch=%d, %zu bytes) http=%d",
+                   presetSn, channel, req.len, code);
     } else {
-        logx::warn("", "[preset %d] %s upload FAILED http=%d (ch=%d, %u bytes)",
-                   presetSn, what, code, channel, fm.bytesUsed);
+        logx::warn("", "[preset %d] snapshot upload FAILED http=%d (ch=%d, %zu bytes)",
+                   presetSn, code, channel, req.len);
+    }
+}
+
+// 静默检测结果上传(silent/upload)：置信度 >= 低阈值的检出结果传给我们自己的检测服务。
+//   带原图 + result_text + confidence；出口固定用 config 的 silent_upload_url。
+void InspectionOrchestrator::uploadSilentResult(const FrameHandle& fh, int channel, int presetSn,
+                                                const std::string& resultText, float confidence) {
+    if (!uploader_ || silentUploadUrl_.empty()) return;
+    if (resultText.empty()) return;                      // 服务端校验 result_text 非空
+    ImageUploadRequest req;
+    if (!prepareFrameUpload(framePool_, fh, channel, presetSn, req)) return;
+    req.url        = silentUploadUrl_;
+    req.kind       = ImageUploadKind::SILENT;
+    req.resultText = resultText;
+    req.confidence = static_cast<double>(confidence);
+    const int code = uploader_->upload(req);
+    if (code >= 200 && code < 300) {
+        logx::info("", "[preset %d] silent uploaded (ch=%d, conf=%.2f, %zu bytes) http=%d",
+                   presetSn, channel, static_cast<double>(confidence), req.len, code);
+    } else {
+        logx::warn("", "[preset %d] silent upload FAILED http=%d (ch=%d, conf=%.2f, %zu bytes)",
+                   presetSn, code, channel, static_cast<double>(confidence), req.len);
     }
 }
 
@@ -262,7 +316,7 @@ void InspectionOrchestrator::emitSnapshotPoint(RouteContext& st, int sn,
 
     // 采集线(/snapshot_task_config)只传图, 不发判定报告：
     //   这条线本来就没有结论可报, 硬发一条 alarm_type=Snapshot 只会让平台当成未知类型。
-    if (st.route.silentSnapshot) {
+    if (st.route.captureOnly) {
         logx::info("", "[preset %d] snapshot -> uploaded (%zu/%zu)",
                    sn, st.judged, st.route.pointTotal);
         return;

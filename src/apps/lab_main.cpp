@@ -96,7 +96,6 @@ int main(int argc, char** argv) {
     // 报告只打印；报告出口是入口自己的事，不进装配
     a.bus.subscribe(topics::kCmdInspection, a.orch.inputQueue());
     a.bus.subscribe(topics::kCmdSnapshot,   a.orch.inputQueue());   // 图片采集任务
-    a.bus.subscribe(topics::kCmdSilent,     a.orch.inputQueue());   // 静默检测采集
     a.bus.subscribe(topics::kCmdInspectionStop, [&a](const Message&) { a.orch.requestStop(); });
     a.bus.subscribe(topics::kEvtInspectionReport, [](const Message& m) {
         logx::info("lab report", "%s", m.payload.json ? m.payload.json->dump().c_str() : "{}");

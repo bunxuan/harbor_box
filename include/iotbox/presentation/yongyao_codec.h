@@ -78,7 +78,6 @@ public:
     static constexpr const char* TOPIC_CMD_INSPECTION      = topics::kCmdInspection;
     static constexpr const char* TOPIC_CMD_INSPECTION_STOP = topics::kCmdInspectionStop;
     static constexpr const char* TOPIC_CMD_SNAPSHOT        = topics::kCmdSnapshot;
-    static constexpr const char* TOPIC_CMD_SILENT          = topics::kCmdSilent;
     static constexpr const char* TOPIC_EVT_YONGYAO         = topics::kEvtYongyao;
     static constexpr const char* TOPIC_EVT_REPORT          = topics::kEvtInspectionReport;
 

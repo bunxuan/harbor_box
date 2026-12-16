@@ -49,6 +49,8 @@ struct YyRecognition {
 // —— 判定结果 ——
 struct YyJudgeResult {
     bool        matched = false;    // 是否成功得出读数/状态（type4/5 恒为 true，检测到与否体现在文案）
+    bool        detected = false;   // 是否真的命中了识别框（未检出/未匹配 = false）
+    float       confidence = 0.f;   // 置信度 [0,1]: 命中识别框的 score；未检出/未匹配 = 0
     std::string alarmType;          // 永耀 alarm_type：MeterPointerValue 等
     std::string alarmValue;         // 读数/状态（如 "开关关" / "指针值: 150.00"）
     std::string alarmDesc;          // 描述文案

@@ -103,6 +103,12 @@ public:
         snapshotUploadUrl_ = inspectionUrl;
         silentUploadUrl_   = silentUrl;
     }
+    // 静默检测双阈值(config.json): low = 传给我们的检测服务, high = 照常上报永耀。
+    //   检出(detected): 两个条件各自独立判断, 都取 >=, 默认 0.1 / 0.6；未检出/未匹配不参与阈值, 照旧只报永耀。
+    void setConfidenceThresholds(float low, float high) {
+        confidenceLow_  = low;
+        confidenceHigh_ = high;
+    }
     void requestStop();                                   // cmd/inspection-stop 直通置位(低延迟)
     std::size_t reportCount()    const { return reportCount_; }
     std::size_t processedCount() const { return processedCount_; }
@@ -118,8 +124,6 @@ private:
     // 图片采集(与巡检并列的一条线): 每个预置位产出一个截图点, 不查标定、不推理、不出报告。
     //   忙时直接丢弃(每天一次的例行采集, 抢不过正在跑的巡检, 明天还有)。
     void beginSnapshotBatch(Json& cmdJson);
-    // 静默检测采集: 与图片采集同一条执行路径, 只是上传接口多 result_text。
-    void beginSilentBatch(Json& cmdJson);
     bool dispatchRoute(ChannelRoute& r);                  // 按 localChannel 投给对应采图单元
     void onCaptured(Task& t);                             // 收到帧 -> 投推理; 失败则计 skipped
     void onRecognized(Task& t);                           // 收到识别 -> 判定 -> 上报 -> 计数
@@ -149,10 +153,7 @@ private:
         std::size_t pointTotal = 0; // 本通道业务点总数(上报 success/total 的分母)
         // —— 图片采集专用(/snapshot_task_config) ——
         std::string imageUpload;    // 图片出口 URL; 空 = 回落到 config 的 snapshot_upload_url
-        bool        silentSnapshot = false;  // true = 只传图, 不出判定报告(采集线)
-        // 上传接口形态: INSPECTION = /inspection/upload, SILENT = /silent/upload(多 result_text)
-        ImageUploadKind uploadKind = ImageUploadKind::INSPECTION;
-        std::string resultText;     // SILENT 必填; 采集阶段先填占位值
+        bool        captureOnly = false;     // true = 只传图, 不出判定报告(采集线)
     };
     struct RouteContext {
         ChannelRoute route;
@@ -169,16 +170,20 @@ private:
     void emitSnapshotPoint(RouteContext& st, int sn, const ChannelPoint& pt,
                            const std::string& plainB64);
 
-    // 把一个预置位的整帧 JPEG 传到检测服务(Snapshot/静默检测专用); 无 uploader 时是空操作。
+    // 把一个预置位的整帧 JPEG 传到检测服务(inspection/upload, Snapshot 专用); 无 uploader 时是空操作。
     // 失败只记日志: 传图不参与判定, 也不该让巡检结果变成失败。
-    // 出口地址/接口形态/result_text 都取自路线(任务级优先, 已回落成 config 默认)。
+    // url: 出口地址(任务级优先, 已由调用方回落成 config 默认); 空 = 不发。
     void uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
-                             const ChannelRoute& route);
+                             const std::string& url);
 
-    // 图片采集/静默检测共用的批次构建: 一个预置位 = 一个截图点。
+    // 静默检测结果上传(silent/upload): 判定置信度落在 [low, ...) 的结果传给我们自己的检测服务,
+    //   带原图 + result_text + confidence。出口固定用 config 的 silent_upload_url。
+    void uploadSilentResult(const FrameHandle& fh, int channel, int presetSn,
+                            const std::string& resultText, float confidence);
+
+    // 图片采集(/snapshot_task_config)的批次构建: 一个预置位 = 一个截图点。
     //   defaultUrl 是 config 里的默认出口，任务自带的 upload_url 优先。
-    void beginCaptureBatch(Json& cmdJson, ImageUploadKind kind,
-                           const std::string& defaultUrl, const char* tag);
+    void beginCaptureBatch(Json& cmdJson, const std::string& defaultUrl, const char* tag);
 
     // 一条平台 task -> 一条路线(纯数据变形: 拼 taskId、映射通道、按 algo 从标定展开点位)。
     //   nullopt = 这条 task 在当前标定下没有可跑的点, 由 beginBatch 跳过。
@@ -206,7 +211,9 @@ private:
     IReportImageEncoder* imageEncoder_ = nullptr;   // 报告配图: 空则 image 回落占位串
     IImageUploader*      uploader_ = nullptr;       // Snapshot 抓图上传: 空则只出报告不传图
     std::string          snapshotUploadUrl_;        // 采集默认出口(任务 upload_url 优先)
-    std::string          silentUploadUrl_;          // 静默检测默认出口
+    std::string          silentUploadUrl_;          // 静默检测出口(/silent/upload)
+    float                confidenceLow_  = 0.1f;    // >= 低阈值: 传给我们的检测服务
+    float                confidenceHigh_ = 0.6f;    // >= 高阈值: 照常上报永耀
     std::unordered_map<std::string, YyCalibration> calibrations_;   // 标定表: key="本地通道:busId"
     std::map<std::string, int> channelMap_;                          // 业务通道 -> 本地通道
     std::string                standardRoot_;                        // standardImg 标签根目录

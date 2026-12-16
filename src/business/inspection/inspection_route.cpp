@@ -105,7 +105,6 @@ std::optional<InspectionOrchestrator::ChannelRoute> InspectionOrchestrator::buil
     // Snapshot 截图点也要传图归档: 巡检线默认走 inspection/upload(与 /snapshot_task_config 同一口)。
     //   普通点永远不会调用上传, 所以这里填上不影响判定与报告。
     r.imageUpload = snapshotUploadUrl_;
-    r.uploadKind  = ImageUploadKind::INSPECTION;
     auto cm = channelMap_.find(r.channel);
     r.localChannel = (cm == channelMap_.end()) ? 1 : cm->second;   // camera.json 映射
     r.presets.reserve(static_cast<std::size_t>(t.at("presetCount").asInt(0)));
@@ -187,19 +186,15 @@ void InspectionOrchestrator::beginBatch(Json& cmdJson) {
     for (auto& st : routes_) dispatchRoute(st.route);
 }
 
-// 图片采集 / 静默检测：一条 task -> 一条 ChannelRoute（每个预置位一个截图点）。
+// 图片采集(/snapshot_task_config)：一条 task -> 一条 ChannelRoute（每个预置位一个截图点）。
 //   与巡检 buildRoute 的区别：不查标定表、不算 algo 掩码、不取标准图 ——
 //   这条线的产物只是"图 + 通道 + 预置位号"，判不判由平台另说。
 //   忙时直接丢弃：云台只有一个，插进正在跑的巡理会互相打断，而采集是每天一次的例行事。
 void InspectionOrchestrator::beginSnapshotBatch(Json& cmdJson) {
-    beginCaptureBatch(cmdJson, ImageUploadKind::INSPECTION, snapshotUploadUrl_, "snapshot");
+    beginCaptureBatch(cmdJson, snapshotUploadUrl_, "snapshot");
 }
 
-void InspectionOrchestrator::beginSilentBatch(Json& cmdJson) {
-    beginCaptureBatch(cmdJson, ImageUploadKind::SILENT, silentUploadUrl_, "silent");
-}
-
-void InspectionOrchestrator::beginCaptureBatch(Json& cmdJson, ImageUploadKind kind,
+void InspectionOrchestrator::beginCaptureBatch(Json& cmdJson,
                                                const std::string& defaultUrl, const char* tag) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
     if (phase_ != InspPhase::IDLE && phase_ != InspPhase::DONE) {
@@ -222,13 +217,7 @@ void InspectionOrchestrator::beginCaptureBatch(Json& cmdJson, ImageUploadKind ki
         r.sipId      = t.at("cameraSipId").asString("");
         r.channel    = t.at("cameraChannel").asString("");
         r.imageUpload = t.at("uploadUrl").asString("");   // 空 = 回落全局配置
-        r.silentSnapshot = true;                          // 只传图, 不出判定报告
-        r.uploadKind = kind;
-        if (kind == ImageUploadKind::SILENT) {
-            // 服务端校验 result_text 非空; 采集阶段还没跑检测, 先给占位值
-            const std::string rt = t.at("resultText").asString("");
-            r.resultText = rt.empty() ? "no_detection" : rt;
-        }
+        r.captureOnly = true;                             // 只传图, 不出判定报告
         r.taskId = batchId_ + "#" + tag + "#" + r.channel;
         if (!r.taskName.empty()) r.taskId += "#" + r.taskName;
         auto cm = channelMap_.find(r.channel);

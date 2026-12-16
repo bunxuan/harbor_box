@@ -14,6 +14,8 @@
   "notify_url": "",
   "snapshot_upload_url": "http://192.168.31.112:8080/api/detection/inspection/upload",
   "silent_upload_url": "http://192.168.31.112:8080/api/detection/silent/upload",
+  "confidence_low_threshold": 0.1,
+  "confidence_high_threshold": 0.6,
   "dwell_ms": 3000,
   "max_retries": 3,
   "clarity_threshold": 120,

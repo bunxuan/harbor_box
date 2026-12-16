@@ -64,6 +64,10 @@ struct AppConfig {
     std::string snapshotUploadUrl;
     // 静默检测上传地址（同上，接口多一个 result_text）
     std::string silentUploadUrl;
+    // 静默检测双阈值：>= 低阈值传我们的检测服务(/silent/upload)，>= 高阈值照常上报永耀。
+    //   两个条件独立判断；默认 0.1 / 0.6，可在 config.json 里改。
+    float       confidenceLowThreshold  = 0.1f;
+    float       confidenceHighThreshold = 0.6f;
     std::string mqttTopic;          // /mengbian/intelligent/<sip>
     // 日志落盘(可选): 空 = 只控制台; 相对路径按 config 目录解析
     std::string logFile;

@@ -262,6 +262,11 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
         logx::info("", "[assembly] image upload: inspection=%s silent=%s",
                    cfg.snapshotUploadUrl.c_str(), cfg.silentUploadUrl.c_str());
     }
+    // 静默检测双阈值：>= low 传我们的检测服务，>= high 照常上报永耀（config.json 可改）
+    orch.setConfidenceThresholds(cfg.confidenceLowThreshold, cfg.confidenceHighThreshold);
+    logx::info("", "[assembly] confidence thresholds: low=%.2f (silent) high=%.2f (yongyao)",
+               static_cast<double>(cfg.confidenceLowThreshold),
+               static_cast<double>(cfg.confidenceHighThreshold));
     return true;
 }
 

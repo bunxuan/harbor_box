@@ -47,11 +47,6 @@ void InspectionOrchestrator::handleNow(Task& t) {
         if (t.payload.json && (*t.payload.json)["tasks"].isArray()) {
             beginSnapshotBatch(*t.payload.json);
         }
-    } else if (topic == topics::kCmdSilent) {
-        // 静默检测: 同一条采集路径, 换成 /silent/upload(多一个 result_text)
-        if (t.payload.json && (*t.payload.json)["tasks"].isArray()) {
-            beginSilentBatch(*t.payload.json);
-        }
     } else if (topic == topics::kEvtYyCaptured) {
         onCaptured(t);                         // 采集单元回流: 帧 -> 投推理 / 失败跳过
     } else if (topic == topics::kEvtYyRecognized) {

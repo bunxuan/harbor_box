@@ -160,6 +160,8 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
         for (const auto& rec : recognitions)
             if (rec.cls == "box_open") {
                 open = true;
+                r.detected = true;
+                r.confidence = rec.score;
                 r.hasBox = true;
                 r.bx1 = rec.x1; r.by1 = rec.y1; r.bx2 = rec.x2; r.by2 = rec.y2;
                 break;
@@ -177,6 +179,8 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
         for (const auto& rec : recognitions)
             if (rec.cls == "broken") {
                 broken = true;
+                r.detected = true;
+                r.confidence = rec.score;
                 r.hasBox = true;
                 r.bx1 = rec.x1; r.by1 = rec.y1; r.bx2 = rec.x2; r.by2 = rec.y2;
                 break;
@@ -196,6 +200,8 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
         for (const auto& rec : recognitions) {
             if (rec.cls != want) continue;
             hit = true;
+            r.detected = true;
+            r.confidence = rec.score;
             r.hasBox = true;
             r.bx1 = rec.x1; r.by1 = rec.y1; r.bx2 = rec.x2; r.by2 = rec.y2;
             break;
@@ -226,6 +232,8 @@ YyJudgeResult InspectionJudge::judge(const std::vector<YyRecognition>& recogniti
     }
 
     r.matched    = true;
+    r.detected   = true;
+    r.confidence = best->score;                         // 命中框置信度(用于静默检测双阈值分流)
     // 画框用"当前帧坐标"的原始识别框（未减 offset）：offset 只是比对用的对齐量
     r.hasBox = true;
     r.bx1 = best->x1; r.by1 = best->y1; r.bx2 = best->x2; r.by2 = best->y2;

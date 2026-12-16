@@ -24,8 +24,6 @@ constexpr const char* kCmdInspectionStop = "cmd/inspection-stop";
 // 平台 /snapshot_task_config：图片采集（不判定，只转台抓图 + 传到检测服务）。
 //   与巡检完全分开的一条业务线：没有 algo、没有 alarm_upload，载荷带 uploadUrl。
 constexpr const char* kCmdSnapshot       = "cmd/snapshot";
-// 平台 /silent_task_config：静默检测采集。同样只抓图，但上传接口多一个 result_text。
-constexpr const char* kCmdSilent         = "cmd/silent";
 
 // ==================================================================
 //  巡检：内部回流（编排者 <-> 单元）

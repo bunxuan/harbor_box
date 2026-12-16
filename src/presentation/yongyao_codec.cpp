@@ -143,12 +143,10 @@ bool YongYaoCodec::decode(Message& out) {
         return true;
     }
 
-    // —— 采集类: /snapshot_task_config(图片归档) 与 /silent_task_config(静默检测) ——
-    //   两者报文同形, 差别只在运行期走哪个上传接口(/silent/upload 多一个 result_text)。
-    //   这里只归字段, 不判定、不查标定。
-    if (ev == "/snapshot_task_config" || ev == "/silent_task_config") {
-        const bool silent = (ev == "/silent_task_config");
-        out.payload.topic = silent ? TOPIC_CMD_SILENT : TOPIC_CMD_SNAPSHOT;
+    // —— 图片采集: 与巡检并列的另一条业务线(不判定, 只抓图上传) ——
+    //   注: 静默检测不走单独事件, 它寄在普通巡检的判定结果上按置信度双阈值分流。
+    if (ev == "/snapshot_task_config") {
+        out.payload.topic = TOPIC_CMD_SNAPSHOT;
         Json n = Json::object();
         n["event"]      = Json(ev);
         n["message_id"] = Json(scalar(j.at("message_id")));
@@ -228,7 +226,6 @@ Json YongYaoCodec::normalizeSnapshotTasks(Json& taskConfig) {
         task["cameraSipId"]   = Json(t.at("camera_sip_id").asString(""));
         task["cameraChannel"] = Json(channel);
         task["uploadUrl"]     = Json(t.at("upload_url").asString(""));
-        task["resultText"]    = Json(t.at("result_text").asString(""));  // 仅静默检测用
 
         Json presets = Json::array();
         Json& pl = t["preset_list"];

@@ -139,7 +139,6 @@ int main(int argc, char** argv) {
     std::size_t reports = 0;
     bus.subscribe(topics::kCmdInspection, orch.inputQueue());
     bus.subscribe(topics::kCmdSnapshot,   orch.inputQueue());   // 图片采集(只传图, 不判定)
-    bus.subscribe(topics::kCmdSilent,     orch.inputQueue());   // 静默检测采集(传图 + result_text)
     bus.subscribe(topics::kCmdInspectionStop, [&orch](const Message&) { orch.requestStop(); });
     bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) {
         ++reports;

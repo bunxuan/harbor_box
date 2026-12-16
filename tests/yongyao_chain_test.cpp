@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "iotbox/core/json.h"
 #include "iotbox/core/topics.h"
@@ -42,6 +43,33 @@ public:
     bool put(const std::string& url) override {
         lastPut = url;
         return true;
+    }
+};
+
+// 记录所有上传请求的假上传器（不发网络），验证静默检测双阈值分流用。
+class RecordingUploader final : public IImageUploader {
+public:
+    struct Rec {
+        ImageUploadKind kind;
+        std::string url, channel, resultText, captureTime;
+        int presetSn;
+        double confidence;
+        std::size_t len;
+    };
+    std::vector<Rec> reqs;
+    int upload(const ImageUploadRequest& req) override {
+        reqs.push_back({req.kind, req.url, req.channel, req.resultText,
+                        req.captureTime, req.presetSn, req.confidence, req.len});
+        return 200;
+    }
+    int countKind(ImageUploadKind k) const {
+        int n = 0;
+        for (const auto& r : reqs) if (r.kind == k) ++n;
+        return n;
+    }
+    const Rec* findKind(ImageUploadKind k, int presetSn) const {
+        for (const auto& r : reqs) if (r.kind == k && r.presetSn == presetSn) return &r;
+        return nullptr;
     }
 };
 
@@ -443,6 +471,100 @@ int main() {
         check(inbound == 0, "T7.7 unauthorized connection dropped before bus");
         layer.injectInbound(ProtocolId::MQTT, 7, stop);
         check(inbound == 1, "T7.8 trusted connection published to bus");
+    }
+
+    // ============ T8. 静默检测双阈值分流 ============
+    std::printf("-- T8 confidence dual-threshold routing --\n");
+    {
+        MessageBus bus;
+        AuthService auth;
+        PresentationLayer layer;
+        JsonPtr cfgNoop;
+        layer.init(cfgNoop, &bus, &auth);
+        layer.codecs().add(std::make_shared<YongYaoCodec>());
+        auth.allowConnection(1);
+        RecordingHttpClient http;
+        layer.setHttpClient(&http);
+
+        DeviceManager devices;
+        auto dev = std::make_unique<NvrDevice>(8, 4096);
+        DeviceConfig dc; dc.id = 7102; dc.type = DeviceType::NVR; dc.name = "nvr-thr";
+        dev->open(dc);
+        NvrDevice* raw = dev.get();
+        const DeviceId camId = dc.id;
+        devices.registerDevice(std::move(dev));
+        DeviceControlService control; control.attach(&devices);
+
+        HikConfig cfg; cfg.dwellMs = 25;
+        MockInspector ins;
+
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        rt.init(prof.forPlatform(PlatformId::RK3588));
+        InspectionOrchestrator orch;
+        orch.configure(rt.profiles().orchestrator);
+        orch.init(rt);
+        YyCaptureUnit capUnit;
+        capUnit.configure(rt.profiles().stream);
+        capUnit.init(rt);
+        YyInferUnit infUnit;
+        infUnit.configure(rt.profiles().detect);
+        infUnit.init(rt);
+        capUnit.attach(&devices, &control, camId, &raw->pool(), cfg, &orch);
+        infUnit.attach(&raw->pool(), &ins, &orch);
+        orch.attach(rt, nullptr, &bus, nullptr);
+        orch.attachInspectionUnits(&capUnit, &infUnit);
+        orch.setReportToken("t8-token");
+
+        RecordingUploader up;
+        orch.setImageUploader(&up);
+        orch.setUploadDefaults("http://inspection.test/upload", "http://silent.test/upload");
+        orch.setConfidenceThresholds(0.1f, 0.6f);
+
+        YyCalibration c2; c2.type = 2; c2.x1 = 500; c2.y1 = 400; c2.x2 = 560; c2.y2 = 460;
+        orch.setCalibration(1, 2, c2);
+        YyCalibration c1; c1.type = 1; c1.x1 = 200; c1.y1 = 300; c1.x2 = 320; c1.y2 = 420; c1.range = 300;
+        orch.setCalibration(1, 3, c1);
+        YyCalibration c4; c4.type = 4;
+        orch.setCalibration(1, 5, c4);
+        YyCalibration c5; c5.type = 5;
+        orch.setCalibration(1, 6, c5);
+        ins.setScene(2, { {"KaiGuanOFF", 0.92f, 515, 415, 555, 455} });   // 高置信: 永耀 + silent
+        ins.setScene(3, { {"YiBiao", 0.45f, 210, 310, 310, 410, 45.f} }); // 中置信: 仅 silent
+        ins.setScene(5, { {"box_open", 0.05f, 100, 100, 200, 200} });     // 低置信: 丢弃
+        // preset 6 不设 scene -> type5 未检出 -> 照旧上报永耀
+
+        bus.subscribe(topics::kCmdInspection, orch.inputQueue());
+        bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) { layer.enqueueEgress(m); });
+        capUnit.start();
+        infUnit.start();
+        orch.start();
+        layer.start();
+
+        ByteBuffer cmdRaw = toBytes(makeCommand("t8-run", 0, 2, 6));
+        layer.injectInbound(ProtocolId::MQTT, 1, cmdRaw);
+        std::this_thread::sleep_for(800ms);
+
+        check(orch.processedCount() == 4, "T8.1 all 4 business points judged");
+        check(orch.reportCount() == 2 && http.postCount() == 2,
+              "T8.2 only high-confidence hit + no-detection reported to platform (2)");
+        check(up.countKind(ImageUploadKind::SILENT) == 2,
+              "T8.3 silent uploads: high-confidence + mid-confidence = 2 (low dropped, no-detection skipped)");
+        const auto* hi = up.findKind(ImageUploadKind::SILENT, 2);
+        check(hi && hi->url == "http://silent.test/upload" && !hi->resultText.empty() &&
+              hi->confidence > 0.9 && hi->len > 0 && !hi->captureTime.empty(),
+              "T8.4 high-confidence hit also uploaded to silent with image/result_text/confidence");
+        const auto* mid = up.findKind(ImageUploadKind::SILENT, 3);
+        check(mid && mid->confidence > 0.4 && mid->confidence < 0.5 && !mid->resultText.empty(),
+              "T8.5 mid-confidence hit only uploaded to silent (not reported to platform)");
+        check(up.findKind(ImageUploadKind::SILENT, 5) == nullptr &&
+              up.findKind(ImageUploadKind::SILENT, 6) == nullptr,
+              "T8.6 below-low hit dropped; no-detection not sent to silent");
+
+        orch.stop();
+        infUnit.stop();
+        capUnit.stop();
+        layer.stop();
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);
