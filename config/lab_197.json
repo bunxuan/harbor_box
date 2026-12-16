@@ -1,5 +1,5 @@
 {
-  "_comment": "实验室配置：NVR 192.168.31.197（DS-96128N，ch1 = DS-2DE7223IW-A 球机）。现场用 config.json，别改这份。",
+  "_comment": "实验室配置模板：NVR 192.168.31.197（DS-96128N，ch1 = DS-2DE7223IW-A 球机）。凭据不入库，复制成 config/lab_197.local.json（已 gitignore）再填 nvr_password。",
   "token": "lab",
   "sip": "05741107011115434101",
   "mqtt_username": "admin",
@@ -7,7 +7,7 @@
   "mqtt_ip": "",
   "mqtt_port": 1883,
   "nvr_username": "admin",
-  "nvr_password": "hknvr666",
+  "nvr_password": "CHANGE_ME",
   "nvr_ip": "192.168.31.197",
   "nvr_capture_width": 960,
   "nvr_capture_height": 540,
