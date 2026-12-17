@@ -94,8 +94,8 @@ int main(int argc, char** argv) {
                configPath.c_str(), a.channel, a.cfg.synthetic ? "synthetic" : "nvr");
 
     // 报告只打印；报告出口是入口自己的事，不进装配
-    a.bus.subscribe(topics::kCmdInspection, a.orch.inputQueue());
-    a.bus.subscribe(topics::kCmdSnapshot,   a.orch.inputQueue());   // 图片采集任务
+    a.bus.subscribe(topics::kCmdInspection, [&a](const Message& m) { a.orch.submit(m); });
+    a.bus.subscribe(topics::kCmdSnapshot,   [&a](const Message& m) { a.orch.submit(m); });   // 图片采集任务
     a.bus.subscribe(topics::kCmdInspectionStop, [&a](const Message&) { a.orch.requestStop(); });
     a.bus.subscribe(topics::kEvtInspectionReport, [](const Message& m) {
         logx::info("lab report", "%s", m.payload.json ? m.payload.json->dump().c_str() : "{}");

@@ -1,16 +1,18 @@
-// inspection_route.cpp — 编排者的"计划"侧：把一条命令折成 N 条 ChannelRoute，再整条投给采图单元
+// inspection_route.cpp — 编排者的"计划"侧：归一 JSON -> 强类型批次 -> N 条 ChannelRoute -> 投给采图单元
 //
-// 这里只做结构与归并，不碰帧、不碰判定：
-//   tasks[] -> 每通道一条 ChannelRoute -> 按 presetSn 归并物理预置位 -> cmd/yy-run 一次入队
+// 三段：
+//   parseInspectionBatch / parseSnapshotBatch : 归一 JSON -> 强类型 Batch（只做结构校验，不碰标定）
+//   beginBatch / beginSnapshotBatch           : 结合标定表/通道映射把 Batch 展开成 ChannelRoute
+//   dispatchRoute                             : 把 ChannelRoute 转成 RunRequest 投给采图单元
 // 归并在编排者做（而不是靠下发顺序相邻），保证平台乱序下发也不会重复采图。
 #include "iotbox/business/business.h"
 
 #include "iotbox/core/logx.h"
-#include "iotbox/core/topics.h"
 
 #include <chrono>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace iotbox {
@@ -18,16 +20,16 @@ namespace iotbox {
 namespace {
 
 // 平台字段既可能是数字也可能是字符串（task_name 实测出现过 "54"），统一收成 int
-static int jsonInt(const Json& v, int def = 0) {
+int jsonInt(const Json& v, int def = 0) {
     if (v.type() == Json::Type::STRING) { try { return std::stoi(v.asString("")); } catch (...) { return def; } }
     return static_cast<int>(v.asInt(def));
 }
 
-// 新协议: task 级 algo 串 -> 标定 type 位掩码(多个 algo 取并集)
-//   "bmwh,jsxs" = type8|type7。认不出的名字只告警, 不影响其它 algo;
-//   整条 task 一个都不认识时返回 0, 调用方据此不产生点位(避免拿错模型去判)。
-static unsigned algoMaskOf(Json t) {          // 取副本: Json 数组下标只有非 const 版
-    Json algos = t.at("algos");               // 副本: Json 数组下标只有非 const 版
+// 归一后的 algos[] -> 标定 type 位掩码（多个 algo 取并集）
+//   认不出的名字只告警，不影响其它 algo；整条 task 一个都不认识时返回 0。
+unsigned algoMaskOf(const Json& rawAlgos) {
+    Json algos = rawAlgos;                  // 取副本: Json 数组下标只有非 const 版
+    if (!algos.isArray()) return 0;
     unsigned mask = 0;
     for (std::size_t i = 0; i < algos.size(); ++i) {
         const std::string name = algos[i].asString("");
@@ -41,7 +43,103 @@ static unsigned algoMaskOf(Json t) {          // 取副本: Json 数组下标只
     return mask;
 }
 
+// 预置位表：presetId 必须 > 0（没有预置位号就转不过去）；无效项告警跳过，不丢整批。
+std::vector<PresetRef> parsePresets(const Json& rawPresets, const char* tag,
+                                    const std::string& taskName) {
+    std::vector<PresetRef> out;
+    Json ps = rawPresets;
+    if (!ps.isArray()) {
+        logx::warn("orchestrator", "%s task %s: presets 不是数组 -> 跳过", tag, taskName.c_str());
+        return out;
+    }
+    for (std::size_t k = 0; k < ps.size(); ++k) {
+        Json p = ps[k];
+        const int sn = jsonInt(p.at("presetId"), 0);
+        if (sn <= 0) {
+            logx::warn("orchestrator", "%s task %s: presetId 无效(%d) -> 跳过该预置位",
+                       tag, taskName.c_str(), sn);
+            continue;
+        }
+        PresetRef r;
+        r.presetSn   = sn;
+        r.presetName = p.at("presetName").asString("预置位" + std::to_string(sn));
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
 } // namespace
+
+// ==================================================================
+//  归一 JSON -> 强类型业务模型（结构校验在这里收口；不依赖标定表）
+// ==================================================================
+bool InspectionOrchestrator::parseInspectionBatch(const Json& json, InspectionBatch& out) {
+    out = InspectionBatch{};
+    Json tasks = json.at("tasks");
+    if (!tasks.isArray()) return false;
+    out.batchId = json.at("message_id").asString("");
+
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        Json t = tasks[i];
+        InspectionTaskSpec spec;
+        spec.taskName      = t.at("taskName").asString("");
+        spec.cameraSipId   = t.at("cameraSipId").asString("");
+        spec.cameraChannel = t.at("cameraChannel").asString("");
+        spec.alarmUpload   = t.at("alarmUpload").asString("");
+        if (spec.cameraChannel.empty()) {
+            logx::warn("orchestrator", "inspection task %s: cameraChannel 为空 -> 跳过",
+                       spec.taskName.c_str());
+            continue;
+        }
+        spec.algoMask = algoMaskOf(t.at("algos"));
+        if (spec.algoMask == 0) {
+            logx::warn("orchestrator", "task %s: 没有可识别的 algo, 不产生巡检点",
+                       spec.taskName.c_str());
+            continue;
+        }
+        spec.presets = parsePresets(t.at("presets"), "inspection", spec.taskName);
+        if (spec.presets.empty()) {
+            logx::warn("orchestrator", "inspection task %s: 没有有效预置位 -> 跳过",
+                       spec.taskName.c_str());
+            continue;
+        }
+        out.tasks.push_back(std::move(spec));
+    }
+    return true;
+}
+
+bool InspectionOrchestrator::parseSnapshotBatch(const Json& json, SnapshotBatch& out) {
+    out = SnapshotBatch{};
+    Json tasks = json.at("tasks");
+    if (!tasks.isArray()) return false;
+    out.batchId = json.at("message_id").asString("");
+
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+        Json t = tasks[i];
+        SnapshotTaskSpec spec;
+        spec.taskName      = t.at("taskName").asString("");
+        spec.cameraSipId   = t.at("cameraSipId").asString("");
+        spec.cameraChannel = t.at("cameraChannel").asString("");
+        spec.uploadUrl     = t.at("uploadUrl").asString("");
+        if (spec.cameraChannel.empty()) {
+            logx::warn("orchestrator", "snapshot task %s: cameraChannel 为空 -> 跳过",
+                       spec.taskName.c_str());
+            continue;
+        }
+        spec.presets = parsePresets(t.at("presets"), "snapshot", spec.taskName);
+        if (spec.presets.empty()) {
+            logx::warn("orchestrator", "snapshot task %s: 没有有效预置位 -> 跳过",
+                       spec.taskName.c_str());
+            continue;
+        }
+        out.tasks.push_back(std::move(spec));
+    }
+    return true;
+}
+
+// ==================================================================
+//  标定展开(预置位 + algo 掩码 -> 该位要判的业务点 / 截图点)
+// ==================================================================
 
 // 一个物理预置位的标准图：同位的标定点共用一张，取第一个非空并补上根目录
 std::string InspectionOrchestrator::standardImageOf(
@@ -60,14 +158,14 @@ std::string InspectionOrchestrator::standardImageOf(
 }
 
 // 该位下要判的点：标定里 "通道+设备预置位" 命中、且 type 落在 algo 掩码内的那些
-std::vector<InspectionOrchestrator::ChannelPoint> InspectionOrchestrator::pointsOfPreset(
+std::vector<InspectionPoint> InspectionOrchestrator::pointsOfPreset(
         int localChannel, int sn, unsigned mask, const std::string& presetName,
         const std::unordered_map<std::string, YyCalibration>& cals) {
-    std::vector<ChannelPoint> pts;
+    std::vector<InspectionPoint> pts;
 
     // 截图点不查标定表：平台说这个位要 Snapshot，有没有标定点都得转过去拍一张。
     if (mask & InspectionJudge::kAlgoSnapshot) {
-        ChannelPoint pt;
+        InspectionPoint pt;
         pt.busId = 0;                    // 无业务点，报告里 preset_bus_id = 0
         pt.name  = presetName;
         pt.snapshotOnly = true;
@@ -80,7 +178,7 @@ std::vector<InspectionOrchestrator::ChannelPoint> InspectionOrchestrator::points
         const int csn = (c.presetSn > 0) ? c.presetSn : c.busId;
         if (csn != sn) continue;
         if (!(mask & (1u << c.type))) continue;          // algo 之外的点不判(省一次无效上报)
-        ChannelPoint pt;
+        InspectionPoint pt;
         pt.busId = c.busId;
         pt.name  = presetName;
         pts.push_back(std::move(pt));
@@ -88,59 +186,63 @@ std::vector<InspectionOrchestrator::ChannelPoint> InspectionOrchestrator::points
     return pts;
 }
 
-// 一条平台 task -> 一条路线。只做数据变形, 不碰总线/时序/计数。
-//   nullopt: algo 全认不出, 或标定里没有该预置位的匹配点 —— 这条 task 不产生任何动作。
-std::optional<InspectionOrchestrator::ChannelRoute> InspectionOrchestrator::buildRoute(Json& t) {
+// 一条强类型巡检 task -> 一条路线（结合标定表展开点位；纯数据变形, 不碰总线/时序/计数）
+//   nullopt: 通道不在 camera.json 映射里, 或标定里没有该任务任何预置位的匹配点。
+std::optional<InspectionOrchestrator::ChannelRoute>
+InspectionOrchestrator::buildRoute(const InspectionTaskSpec& t) {
     ChannelRoute r;
-    const std::string chName   = t.at("cameraChannel").asString("");
-    const std::string taskName = t.at("taskName").asString("");
+    const std::string& chName = t.cameraChannel;
+    r.taskId = batchId_ + "#" + chName;
     // 同一通道一次下发多条任务(现场实测就是两条)时, 只按"批次#通道"拼 id 会撞成一条,
     //   第二条永远进不了 done -> 整批卡在 DETECTING。task_name 是平台侧任务号, 天然唯一。
-    r.taskId = batchId_ + "#" + chName;
-    if (!taskName.empty()) r.taskId += "#" + taskName;
-    r.taskName    = taskName;
-    r.sipId       = t.at("cameraSipId").asString("");
+    if (!t.taskName.empty()) r.taskId += "#" + t.taskName;
+    r.taskName    = t.taskName;
+    r.sipId       = t.cameraSipId;
     r.channel     = chName;
-    r.alarmUpload = t.at("alarmUpload").asString("");
+    r.alarmUpload = t.alarmUpload;
     // Snapshot 截图点也要传图归档: 巡检线默认走 inspection/upload(与 /snapshot_task_config 同一口)。
     //   普通点永远不会调用上传, 所以这里填上不影响判定与报告。
     r.imageUpload = snapshotUploadUrl_;
+
+    // 通道映射必须是 camera.json 里显式配过的; 找不到就告警跳过, 不猜默认通道(猜错会拍错云台)。
     auto cm = channelMap_.find(r.channel);
-    r.localChannel = (cm == channelMap_.end()) ? 1 : cm->second;   // camera.json 映射
-    r.presets.reserve(static_cast<std::size_t>(t.at("presetCount").asInt(0)));
+    if (cm == channelMap_.end()) {
+        logx::warn("orchestrator", "task %s: 通道 %s 不在 camera.json 映射里 -> 跳过",
+                   r.taskName.c_str(), r.channel.c_str());
+        return std::nullopt;
+    }
+    r.localChannel = cm->second;
 
     // 任务只给"预置位 + 算法": 该位要判哪些点, 由标定按 通道 + 设备预置位 + type 展开。
     // algo 全认不出时宁可不跑, 也不拿错的模型去判。
-    const unsigned mask = algoMaskOf(t);
+    const unsigned mask = t.algoMask;
     if (mask == 0) {
-        logx::warn("orchestrator", "task %s: 没有可识别的 algo, 不产生巡检点", taskName.c_str());
+        logx::warn("orchestrator", "task %s: 没有可识别的 algo, 不产生巡检点", t.taskName.c_str());
         return std::nullopt;
     }
 
     // 同一物理预置位只转台/抓图/ECC/推理一次, 其下的点各判定各上报
-    auto groupFor = [&r](int sn, const std::string& standardImg) -> ChannelPreset& {
+    auto groupFor = [&r](int sn, const std::string& standardImg) -> InspectionPreset& {
         for (auto& gp : r.presets) if (gp.presetSn == sn) return gp;
-        ChannelPreset np;
+        InspectionPreset np;
         np.presetSn = sn;
         np.standardImg = standardImg;
         r.presets.push_back(std::move(np));
         return r.presets.back();
     };
 
-    Json& ps = t["presets"];
-    for (std::size_t k = 0; k < ps.size(); ++k) {
+    for (const PresetRef& pref : t.presets) {
         // 转台只看平台给的 preset_id: 设备预置位号就是它, 不经 busId 反查标定
-        const int sn = jsonInt(ps[k].at("presetId"), 0);
-        const std::string pname = ps[k].at("presetName").asString("预置位" + std::to_string(sn));
-
-        std::vector<ChannelPoint> pts = pointsOfPreset(r.localChannel, sn, mask, pname, calibrations_);
+        const int sn = pref.presetSn;
+        std::vector<InspectionPoint> pts = pointsOfPreset(r.localChannel, sn, mask,
+                                                          pref.presetName, calibrations_);
         if (pts.empty()) {
             logx::warn("orchestrator", "preset %d: 标定里没有 algo[%s] 对应的点 -> 跳过",
                        sn, InspectionJudge::maskToString(mask).c_str());
             continue;
         }
-        ChannelPreset& grp = groupFor(sn, standardImageOf(r.localChannel, sn,
-                                                          calibrations_, standardRoot_));
+        InspectionPreset& grp = groupFor(sn, standardImageOf(r.localChannel, sn,
+                                                             calibrations_, standardRoot_));
         for (auto& pt : pts) grp.points.push_back(std::move(pt));
         r.pointTotal += pts.size();
     }
@@ -149,7 +251,10 @@ std::optional<InspectionOrchestrator::ChannelRoute> InspectionOrchestrator::buil
     return r;
 }
 
-void InspectionOrchestrator::beginBatch(Json& cmdJson) {
+// ==================================================================
+//  批次入口(强类型)：忙时拒绝/丢弃 + 折成 routes_ + 逐条下发
+// ==================================================================
+void InspectionOrchestrator::beginBatch(const InspectionBatch& batch) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
     // 忙时拒绝: 上一单没跑完又来一条, 不打断当前路线(截断只会产出半份报告), 记日志丢弃。
     // 平台一次下发已含全部通道; 要中途停止用 cmd/inspection-stop, 不要靠重复下发覆盖。
@@ -160,15 +265,14 @@ void InspectionOrchestrator::beginBatch(Json& cmdJson) {
     }
     abortRoutes();                                 // 清上一单可能残留的路线状态
 
-    batchId_ = cmdJson.at("message_id").asString("");
+    batchId_ = batch.batchId;
     if (batchId_.empty()) batchId_ = std::to_string(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
 
-    Json& tasks = cmdJson["tasks"];
-    for (std::size_t i = 0; i < tasks.size(); ++i) {
-        auto built = buildRoute(tasks[i]);
-        if (!built) continue;                       // 该 task 在当前标定下没有可跑的点
+    for (const InspectionTaskSpec& spec : batch.tasks) {
+        auto built = buildRoute(spec);
+        if (!built) continue;                       // 该 task 在当前标定/映射下没有可跑的点
         RouteContext st;
         st.route = std::move(*built);
         routes_.push_back(std::move(st));
@@ -189,12 +293,12 @@ void InspectionOrchestrator::beginBatch(Json& cmdJson) {
 // 图片采集(/snapshot_task_config)：一条 task -> 一条 ChannelRoute（每个预置位一个截图点）。
 //   与巡检 buildRoute 的区别：不查标定表、不算 algo 掩码、不取标准图 ——
 //   这条线的产物只是"图 + 通道 + 预置位号"，判不判由平台另说。
-//   忙时直接丢弃：云台只有一个，插进正在跑的巡理会互相打断，而采集是每天一次的例行事。
-void InspectionOrchestrator::beginSnapshotBatch(Json& cmdJson) {
-    beginCaptureBatch(cmdJson, snapshotUploadUrl_, "snapshot");
+//   忙时直接丢弃：云台只有一个，插进正在跑的巡检会互相打断，而采集是每天一次的例行事。
+void InspectionOrchestrator::beginSnapshotBatch(const SnapshotBatch& batch) {
+    beginCaptureBatch(batch, snapshotUploadUrl_, "snapshot");
 }
 
-void InspectionOrchestrator::beginCaptureBatch(Json& cmdJson,
+void InspectionOrchestrator::beginCaptureBatch(const SnapshotBatch& batch,
                                                const std::string& defaultUrl, const char* tag) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
     if (phase_ != InspPhase::IDLE && phase_ != InspPhase::DONE) {
@@ -204,34 +308,34 @@ void InspectionOrchestrator::beginCaptureBatch(Json& cmdJson,
     }
     abortRoutes();
 
-    batchId_ = cmdJson.at("message_id").asString("");
+    batchId_ = batch.batchId;
     if (batchId_.empty()) batchId_ = std::to_string(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
 
-    Json& tasks = cmdJson["tasks"];
-    for (std::size_t i = 0; i < tasks.size(); ++i) {
-        Json&  t = tasks[i];
+    for (const SnapshotTaskSpec& spec : batch.tasks) {
         ChannelRoute r;
-        r.taskName   = t.at("taskName").asString("");
-        r.sipId      = t.at("cameraSipId").asString("");
-        r.channel    = t.at("cameraChannel").asString("");
-        r.imageUpload = t.at("uploadUrl").asString("");   // 空 = 回落全局配置
+        r.taskName    = spec.taskName;
+        r.sipId       = spec.cameraSipId;
+        r.channel     = spec.cameraChannel;
+        r.imageUpload = spec.uploadUrl;                   // 空 = 回落全局配置
         r.captureOnly = true;                             // 只传图, 不出判定报告
         r.taskId = batchId_ + "#" + tag + "#" + r.channel;
         if (!r.taskName.empty()) r.taskId += "#" + r.taskName;
         auto cm = channelMap_.find(r.channel);
-        r.localChannel = (cm == channelMap_.end()) ? 1 : cm->second;
+        if (cm == channelMap_.end()) {
+            logx::warn("orchestrator", "%s task %s: 通道 %s 不在 camera.json 映射里 -> 跳过",
+                       tag, r.taskName.c_str(), r.channel.c_str());
+            continue;
+        }
+        r.localChannel = cm->second;
 
-        Json& ps = t["presets"];
-        for (std::size_t k = 0; k < ps.size(); ++k) {
-            const int sn = jsonInt(ps[k].at("presetId"), 0);
-            if (sn <= 0) continue;                        // 没有预置位号就转不过去
-            ChannelPreset gp;
-            gp.presetSn = sn;
-            ChannelPoint pt;
+        for (const PresetRef& pref : spec.presets) {
+            InspectionPreset gp;
+            gp.presetSn = pref.presetSn;
+            InspectionPoint pt;
             pt.busId = 0;                                 // 采集没有业务点
-            pt.name  = ps[k].at("presetName").asString("预置位" + std::to_string(sn));
+            pt.name  = pref.presetName;
             pt.snapshotOnly = true;
             gp.points.push_back(std::move(pt));
             r.presets.push_back(std::move(gp));
@@ -274,32 +378,16 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
                    r.taskId.c_str(), r.localChannel, r.pointTotal);
         return false;
     }
-    Task q;
-    q.type = MsgType::COMMAND;
-    q.payload.topic = topics::kCmdYyRun;
-    Json run = Json::object();
-    run["routeId"] = Json(r.taskId);
-    run["taskId"]  = Json(r.taskId);
-    run["epoch"]   = Json(static_cast<std::int64_t>(epoch_));
-    run["channel"] = Json(r.localChannel);
-    run["presets"] = Json::array();
-    for (const auto& g : r.presets) {
-        Json o = Json::object();
-        o["presetSn"] = Json(g.presetSn);
-        o["standardImg"] = Json(g.standardImg);
-        Json pts = Json::array();
-        for (const auto& pt : g.points) {
-            Json x = Json::object();
-            x["busId"] = Json(pt.busId);
-            x["name"]  = Json(pt.name);
-            x["snapshot"] = Json(pt.snapshotOnly);   // 截图点: 采图单元照拍, 编排者不推理
-            pts.push_back(x);
-        }
-        o["points"] = pts;
-        run["presets"].push_back(o);
+    RunRequest req;
+    req.epoch   = epoch_;
+    req.routeId = r.taskId;
+    req.channel = r.localChannel;
+    req.presets = r.presets;
+    const int posted = cap->post(req);                  // 整条路线一次入队; 单元内部逐预置位执行
+    if (posted != 0) {
+        logx::warn("orchestrator", "route %s: capture unit queue rejected (channel %d)",
+                   r.taskId.c_str(), r.localChannel);
     }
-    q.payload.json = makeJson(std::move(run));
-    cap->post(q);                       // 整条路线一次入队; 单元内部逐 waypoint 执行
     return true;
 }
 

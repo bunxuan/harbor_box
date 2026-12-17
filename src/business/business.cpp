@@ -2,7 +2,7 @@
 //
 // 巡检编排者与它的执行单元已拆到 inspection/ 下：
 //   inspection_orchestrator.cpp  装配 / handleNow 分派 / markDone / abortRoutes
-//   inspection_route.cpp         命令 JSON -> ChannelRoute 计划
+//   inspection_route.cpp         归一 JSON -> 强类型批次 -> ChannelRoute 计划
 //   inspection_events.cpp        采图与识别回流 -> 判定 -> 上报
 //   inspection_units.cpp         PresetCapturer / YyCaptureUnit / YyInferUnit
 // 本文件只留与"哪个业务"无关的 L2 通用件。

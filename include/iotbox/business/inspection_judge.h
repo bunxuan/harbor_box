@@ -82,7 +82,7 @@ public:
     //   别名(旧拼音写法)在同一张表里。
     static constexpr unsigned kAlgoAll      = 0xFFFFFFFFu;
     // 截图位: type 只用到 1..9, 取高位不冲突。带这一位的 route 不查标定表,
-    //   直接为该预置位产出一个"截图点"(ChannelPoint::snapshotOnly), 抓完图即上报。
+    //   直接为该预置位产出一个"截图点"(InspectionPoint::snapshotOnly), 抓完图即上报。
     static constexpr unsigned kAlgoSnapshot = 1u << 30;
     static unsigned algoTypeMask(const std::string& algo);
     // 位掩码 → 可读名字，仅用于日志

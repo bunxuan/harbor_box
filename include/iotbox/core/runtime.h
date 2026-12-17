@@ -118,6 +118,66 @@ protected:
 };
 
 // ————————————————————————————————————————————————
+//  强类型单元基座：与 WorkerUnitBase 同一套"有界队列 + 固定线程 + waitPop -> handleNow"语义，
+//  区别只在队列元素是业务强类型消息 Msg，而不是通用 Message/Task。
+//  用途：只做内部契约的单元(巡检的采图/推理/编排者)之间用编译期结构体通信，不经过 JSON 和话题字符串。
+//  面向总线的单元仍继承 WorkerUnitBase(如 PersonOrchestrator / DeviceControlService)。
+// ————————————————————————————————————————————————
+template <class Msg>
+class TypedUnitBase {
+public:
+    virtual ~TypedUnitBase() { stop(); }
+
+    void configure(const UnitProfile& p) { profile_ = p; }
+
+    void init(RuntimeManager& rt) {                          // 建输入队列(MPMC 块数组)
+        input_ = rt.createQueue<Msg>(profile_.queue);
+        threads_ = profile_.thread.initThreads ? profile_.thread.initThreads : 1u;
+    }
+
+    int post(const Msg& m) {                                 // 拷贝入队(生产者侧)
+        if (!input_) return -1;
+        Msg copy = m;
+        return input_->tryPush(std::move(copy)) ? 0 : -1;   // -1 表示满且策略拒绝入队(背压)
+    }
+
+    int start() {                                            // 起 threads_ 条线程(幂等)
+        std::lock_guard<std::mutex> g(poolMtx_);
+        if (!pool_.empty()) return static_cast<int>(pool_.size());
+        running_.store(true);
+        for (std::uint32_t i = 0; i < threads_; ++i)
+            pool_.emplace_back(&TypedUnitBase::runLoop, this);
+        return static_cast<int>(threads_);
+    }
+
+    void stop() {                                            // 置停止标志并 join
+        running_.store(false);
+        std::lock_guard<std::mutex> g(poolMtx_);
+        for (auto& th : pool_) if (th.joinable()) th.join();
+        pool_.clear();
+    }
+
+    QueueHandle<Msg>& inputQueue() { return input_; }        // 装配期接线/观测/丢弃钩子
+
+protected:
+    void runLoop() {                                         // waitPop(50ms) -> handleNow
+        Msg t;
+        while (running_.load(std::memory_order_relaxed)) {
+            if (input_ && input_->waitPop(t, 50))
+                handleNow(t);                                // 真正业务在子类
+        }
+    }
+    virtual void handleNow(Msg&) = 0;                        // 子类只写这一个纯业务函数
+
+    UnitProfile         profile_{};
+    QueueHandle<Msg>    input_;                              // 本单元输入队列
+    std::uint32_t       threads_ = 1;                        // 装配期定死的线程数
+    std::atomic<bool>   running_{false};
+    std::mutex          poolMtx_;                            // 保护 pool_ 的一次性构建
+    std::vector<std::thread> pool_;                          // 常驻线程(起好后不再变动)
+};
+
+// ————————————————————————————————————————————————
 //  资源工厂：装配期唯一建队列的地方。不持有线程、不起后台线程、不做运行期决策。
 // ————————————————————————————————————————————————
 class RuntimeManager final {

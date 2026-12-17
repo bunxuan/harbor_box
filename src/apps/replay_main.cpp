@@ -336,7 +336,7 @@ int main(int argc, char** argv) {
     orch.attachInspectionUnits(capPtrs, &inf);
 
     std::size_t reports = 0;
-    bus.subscribe(topics::kCmdInspection, orch.inputQueue());
+    bus.subscribe(topics::kCmdInspection, [&orch](const Message& m) { orch.submit(m); });
     bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) {
         ++reports;
         // base64 配图一条上百 KB: 默认打摘要(长度), IOTBOX_PRINT_REPORT=1 才转全文

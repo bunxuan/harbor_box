@@ -4,7 +4,7 @@
 //   1) 装配期接线（设备/总线/控制/采图与推理单元/标定/通道映射）
 //   2) handleNow 按 topic 分派到 route(计划) 或 events(结果)
 //   3) markDone / abortRoutes：一条 route 的 judged+skipped 到齐后收口，全部到齐则整单 DONE
-// 具体"JSON -> ChannelRoute"在 inspection_route.cpp，"结果 -> 判定 -> 上报"在 inspection_events.cpp。
+// 具体"归一 JSON -> 强类型批次 -> ChannelRoute"在 inspection_route.cpp，"结果 -> 判定 -> 上报"在 inspection_events.cpp。
 #include "iotbox/business/business.h"
 
 #include "iotbox/core/logx.h"
@@ -17,14 +17,14 @@ namespace iotbox {
 // ==================================================================
 void InspectionOrchestrator::init(RuntimeManager& rt) {
     rt_ = &rt;
-    WorkerUnitBase::init(rt);                 // 建本单元输入队列
+    TypedUnitBase<OrchMessage>::init(rt);     // 建本单元强类型输入队列
     if (input_) {
-        // 背压丢弃: evt/yy-recognized 带帧句柄(报告出图用), 丢消息必须把帧还回池
-        input_->setDiscardHook([this](Task& t) {
-            if (t.payload.topic == topics::kEvtYyRecognized) {
-                const FrameHandle h = unpackHandle(t);
-                if (h && framePool_) framePool_->release(h);
-            }
+        // 背压丢弃: 采图/识别回流都可能带帧句柄, 丢消息必须把帧还回池
+        input_->setDiscardHook([this](OrchMessage& m) {
+            FrameHandle h;
+            if (auto* ev = std::get_if<RecognizedEvent>(&m)) h = ev->frame;
+            else if (auto* cv = std::get_if<CapturedEvent>(&m)) h = cv->frame;
+            if (h && framePool_) framePool_->release(h);
         });
     }
 }
@@ -33,24 +33,35 @@ void InspectionOrchestrator::attach(RuntimeManager& rt, DeviceManager* dev, IMes
     rt_ = &rt; devices_ = dev; bus_ = bus; control_ = control;
 }
 
-void InspectionOrchestrator::handleNow(Task& t) {
-    const std::string& topic = t.payload.topic;
-    if (topic == topics::kCmdInspection) {
-        // 载荷带 tasks[] = YongYaoCodec 归一任务；缺 tasks[] 视为无效命令，直接忽略。
-        if (t.payload.json && (*t.payload.json)["tasks"].isArray()) {
-            beginBatch(*t.payload.json);       // 折成 N 条 Route 并整条下发, 立即返回
+// 总线订阅适配：Message(归一 topic + JSON) -> CommandMsg 入强类型队列。
+void InspectionOrchestrator::submit(const Message& m) {
+    CommandMsg c;
+    c.topic = m.payload.topic;
+    c.json  = m.payload.json;
+    if (post(OrchMessage(std::move(c))) != 0) {
+        logx::warn("orchestrator", "command dropped: input queue rejected (topic=%s)",
+                   m.payload.topic.c_str());
+    }
+}
+
+void InspectionOrchestrator::handleNow(OrchMessage& m) {
+    if (auto* c = std::get_if<CommandMsg>(&m)) {
+        if (!c->json) return;
+        if (c->topic == topics::kCmdInspection) {
+            // 载荷带 tasks[] = YongYaoCodec 归一任务；结构校验不过视为无效命令，直接忽略。
+            InspectionBatch batch;
+            if (parseInspectionBatch(*c->json, batch)) beginBatch(batch);
+        } else if (c->topic == topics::kCmdSnapshot) {
+            // 图片采集: 与巡检并列的另一条线, 只转台抓图上传(忙时由 beginSnapshotBatch 丢弃)
+            SnapshotBatch batch;
+            if (parseSnapshotBatch(*c->json, batch)) beginSnapshotBatch(batch);
+        } else if (c->topic == topics::kCmdInspectionStop) {
+            requestStop();                     // 停止: 推进到下一步时中止(不阻塞等待)
         }
-    } else if (topic == topics::kCmdInspectionStop) {
-        requestStop();                         // 停止: 推进到下一步时中止(不阻塞等待)
-    } else if (topic == topics::kCmdSnapshot) {
-        // 图片采集: 与巡检并列的另一条线, 只转台抓图上传(忙时由 beginSnapshotBatch 丢弃)
-        if (t.payload.json && (*t.payload.json)["tasks"].isArray()) {
-            beginSnapshotBatch(*t.payload.json);
-        }
-    } else if (topic == topics::kEvtYyCaptured) {
-        onCaptured(t);                         // 采集单元回流: 帧 -> 投推理 / 失败跳过
-    } else if (topic == topics::kEvtYyRecognized) {
-        onRecognized(t);                       // 推理单元回流: 判定 -> 上报 -> 推下一步
+    } else if (auto* ev = std::get_if<CapturedEvent>(&m)) {
+        onCaptured(*ev);                       // 采集单元回流: 帧 -> 投推理 / 失败跳过
+    } else if (auto* ev = std::get_if<RecognizedEvent>(&m)) {
+        onRecognized(*ev);                     // 推理单元回流: 判定 -> 上报 -> 计数
     }
 }
 

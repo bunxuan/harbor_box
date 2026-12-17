@@ -16,17 +16,16 @@
 
 namespace iotbox {
 
-const InspectionOrchestrator::ChannelPreset*
+const InspectionPreset*
 InspectionOrchestrator::findPreset(const ChannelRoute& route, int presetSn) {
     for (const auto& g : route.presets) if (g.presetSn == presetSn) return &g;
     return nullptr;
 }
 
-void InspectionOrchestrator::onCaptured(Task& t) {
+void InspectionOrchestrator::onCaptured(CapturedEvent& ev) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
-    Json& p = *t.payload.json;
-    const FrameHandle fh = unpackHandle(t);
-    const std::string routeId = p.at("routeId").asString("");
+    const FrameHandle fh = ev.frame;
+    const std::string& routeId = ev.routeId;
     RouteContext* st = nullptr;
     for (auto& s : routes_) if (s.route.taskId == routeId) { st = &s; break; }
     if (!running_ || !st) {                            // 已停止/已换任务 -> 陈旧帧归池
@@ -34,8 +33,8 @@ void InspectionOrchestrator::onCaptured(Task& t) {
         return;
     }
 
-    const int sn = static_cast<int>(p.at("presetSn").asInt());
-    const ChannelPreset* grp = findPreset(st->route, sn);
+    const int sn = ev.presetSn;
+    const InspectionPreset* grp = findPreset(st->route, sn);
     if (!grp) {                                        // 不该发生: 路线正是按同一份 presets 建的
         logx::warn("", "[preset %d] captured group missing in route -> frame released", sn);
         if (fh && framePool_) framePool_->release(fh);
@@ -44,11 +43,10 @@ void InspectionOrchestrator::onCaptured(Task& t) {
     const std::size_t nPts = grp->points.size();
 
     // —— 采图失败(3 次仍糊/抓图错): 该物理位下的所有点一起跳过; 采图单元继续下一个 ——
-    if (!p.at("ok").asBool(false)) {
+    if (!ev.ok) {
         // 这里的编号是设备侧 presetSn(不是 busId), 前缀写清楚免得和 judged 行混
         logx::warn("", "[preset %d] capture abandoned (attempts=%d clarity=%.0f) -> %zu point(s) skipped",
-                   sn, static_cast<int>(p.at("attempts").asInt()),
-                   static_cast<double>(p.at("clarity").asNumber()), nPts);
+                   sn, ev.attempts, ev.clarity, nPts);
         st->skipped += nPts;
         markDone(routeId);
         return;
@@ -73,62 +71,45 @@ void InspectionOrchestrator::onCaptured(Task& t) {
         return;
     }
 
-    // —— 有帧: 一次推理服务该物理位下的全部业务点(帧所有权随消息转移) ——
-    Task q;
-    q.type = MsgType::COMMAND;
-    q.payload.topic = topics::kCmdYyInfer;
-    Json ip = Json::object();
-    ip["routeId"]  = Json(routeId);
-    ip["presetSn"] = Json(static_cast<std::int64_t>(sn));
-    ip["channel"]  = Json(static_cast<std::int64_t>(p.at("channel").asInt(st->route.localChannel)));
-    ip["dx"]       = Json(static_cast<double>(p.at("dx").asNumber()));
-    ip["dy"]       = Json(static_cast<double>(p.at("dy").asNumber()));
-    // 不带 points: 点表由编排者自己保管(ChannelRoute.presets), 事件只负责"哪张图、偏多少"。
-    q.payload.json = makeJson(std::move(ip));
-    packHandle(q, fh);
-    inferUnit_->post(q);
+    // —— 有帧: 一次推理服务该物理位下的全部业务点(帧所有权随请求转移) ——
+    InferRequest ir;
+    ir.routeId  = routeId;
+    ir.presetSn = sn;
+    ir.channel  = ev.channel;
+    ir.dx       = ev.dx;
+    ir.dy       = ev.dy;
+    ir.frame    = fh;
+    // 不带 points: 点表由编排者自己保管(ChannelRoute.presets), 请求只负责"哪张图、偏多少"。
+    inferUnit_->post(ir);
     phase_ = InspPhase::DETECTING;
 }
 
-void InspectionOrchestrator::onRecognized(Task& t) {
+void InspectionOrchestrator::onRecognized(RecognizedEvent& ev) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
-    Json& p = *t.payload.json;
-    const FrameHandle fh = unpackHandle(t);               // 报告配图用, 本函数出口统一归还
+    const FrameHandle fh = ev.frame;                      // 报告配图用, 本函数出口统一归还
     auto releaseFrame = [&]() { if (fh && framePool_) framePool_->release(fh); };
-    const std::string routeId = p.at("routeId").asString("");
+    const std::string& routeId = ev.routeId;
     RouteContext* st = nullptr;
     for (auto& s : routes_) if (s.route.taskId == routeId) { st = &s; break; }
     if (!running_ || !st) { releaseFrame(); return; }     // 已停止/已换任务 -> 丢弃, 不上报
 
-    const int sn = static_cast<int>(p.at("presetSn").asInt());
-    const int ch = static_cast<int>(p.at("channel").asInt(st->route.localChannel));
-    const double dx = p.at("dx").asNumber(), dy = p.at("dy").asNumber();
+    const int sn = ev.presetSn;
+    const int ch = ev.channel;
+    const float dx = ev.dx, dy = ev.dy;
 
     // 点表不再随事件传: 从本路线自己的 presets 里按 presetSn 取回(与采图时同一份数据)。
-    const ChannelPreset* grp = findPreset(st->route, sn);
+    const InspectionPreset* grp = findPreset(st->route, sn);
     if (!grp) {                                            // 不该发生: 路线与 presets 同源
         logx::warn("", "[preset %d] recognized group missing in route -> frame released", sn);
         releaseFrame();
         return;
     }
 
-    // 识别只跑了一次(整个物理预置位), 这里解析一次, 供该位下所有业务点复用。
-    std::vector<YyRecognition> recs;
-    Json& arr = p["recs"];
-    for (std::size_t i = 0; i < arr.size(); ++i) {
-        YyRecognition r;
-        r.cls   = arr[i].at("cls").asString("");
-        r.score = static_cast<float>(arr[i].at("score").asNumber());
-        r.x1 = static_cast<float>(arr[i].at("x1").asNumber());
-        r.y1 = static_cast<float>(arr[i].at("y1").asNumber());
-        r.x2 = static_cast<float>(arr[i].at("x2").asNumber());
-        r.y2 = static_cast<float>(arr[i].at("y2").asNumber());
-        r.angle = static_cast<float>(arr[i].at("angle").asNumber());
-        recs.push_back(r);
-    }
+    // 识别只跑了一次(整个物理预置位), 事件里的 recs 供该位下所有业务点复用。
+    const std::vector<YyRecognition>& recs = ev.recs;
 
     // —— 逐业务点判定 + 上报: 同一帧/同一 ECC 偏移, 各自查自己的标定框 ——
-    const std::vector<ChannelPoint>& pts = grp->points;
+    const std::vector<InspectionPoint>& pts = grp->points;
     // 配图缓存: 未命中的点共用同一张"无框整帧", 只编一次 JPEG(命中点各自画框)
     std::string plainB64;
     bool plainDone = false;
@@ -303,7 +284,7 @@ void InspectionOrchestrator::uploadSilentResult(const FrameHandle& fh, int chann
 // 截图点的上报：没有标定、没有识别，只把这一帧原图挂上去。
 //   报告字段与普通点同形，alarm_type 用 "Snapshot" 让平台能区分"这是图、不是结论"。
 void InspectionOrchestrator::emitSnapshotPoint(RouteContext& st, int sn,
-                                               const ChannelPoint& pt,
+                                               const InspectionPoint& pt,
                                                const std::string& plainB64) {
     YyJudgeResult r;
     r.matched    = true;      // 抓图失败在 onCaptured 已按 skipped 计, 走到这里就是拍到了

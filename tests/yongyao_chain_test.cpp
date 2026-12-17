@@ -377,11 +377,12 @@ int main() {
         orch.setCalibration(1, 5, c4);
         YyCalibration c5; c5.type = 5;
         orch.setCalibration(1, 6, c5);
+        orch.setChannelMap("34020000001320000001", 1);   // camera.json 映射: 业务通道 -> 本地通道
         ins.setScene(2, { {"KaiGuanOFF", 0.92f, 515, 415, 555, 455} });
         ins.setScene(3, { {"YiBiao", 0.95f, 210, 310, 310, 410, 45.f} });
         ins.setScene(5, { {"box_open", 0.90f, 100, 100, 200, 200} });
 
-        bus.subscribe(topics::kCmdInspection, orch.inputQueue());
+        bus.subscribe(topics::kCmdInspection, [&orch](const Message& m) { orch.submit(m); });
         bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) { layer.enqueueEgress(m); });
         bus.subscribe(topics::kCmdInspectionStop, [&](const Message&) { orch.requestStop(); });
         capUnit.start();
@@ -529,12 +530,13 @@ int main() {
         orch.setCalibration(1, 5, c4);
         YyCalibration c5; c5.type = 5;
         orch.setCalibration(1, 6, c5);
+        orch.setChannelMap("34020000001320000001", 1);   // camera.json 映射: 业务通道 -> 本地通道
         ins.setScene(2, { {"KaiGuanOFF", 0.92f, 515, 415, 555, 455} });   // 高置信: 永耀 + silent
         ins.setScene(3, { {"YiBiao", 0.45f, 210, 310, 310, 410, 45.f} }); // 中置信: 仅 silent
         ins.setScene(5, { {"box_open", 0.05f, 100, 100, 200, 200} });     // 低置信: 丢弃
         // preset 6 不设 scene -> type5 未检出 -> 照旧上报永耀
 
-        bus.subscribe(topics::kCmdInspection, orch.inputQueue());
+        bus.subscribe(topics::kCmdInspection, [&orch](const Message& m) { orch.submit(m); });
         bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) { layer.enqueueEgress(m); });
         capUnit.start();
         infUnit.start();
@@ -565,6 +567,79 @@ int main() {
         infUnit.stop();
         capUnit.stop();
         layer.stop();
+    }
+
+    // ============ T9. 归一 JSON -> 强类型批次（解析/校验） ============
+    std::printf("-- T9 batch parsing / validation --\n");
+    {
+        YongYaoCodec codec;
+        Message m;
+        codec.feed(toBytes(makeCommand("t9-1", 0, 2, 4)));
+        check(codec.decode(m), "T9.0 normalized inspection command decoded");
+        InspectionBatch b;
+        const bool ok = InspectionOrchestrator::parseInspectionBatch(*m.payload.json, b);
+        check(ok && b.batchId == "t9-1" && b.tasks.size() == 1 &&
+              b.tasks[0].cameraChannel == "34020000001320000001" &&
+              b.tasks[0].algoMask != 0 && b.tasks[0].presets.size() == 3 &&
+              b.tasks[0].presets[0].presetSn == 2 && b.tasks[0].presets[2].presetSn == 4,
+              "T9.1 parseInspectionBatch -> typed batch (mask + preset refs)");
+        check(b.tasks[0].presets[1].presetName == "预置位3",
+              "T9.2 presetName carried into PresetRef");
+
+        Json bad = Json::object();
+        bad["message_id"] = Json("x");
+        InspectionBatch b2;
+        check(!InspectionOrchestrator::parseInspectionBatch(bad, b2),
+              "T9.3 missing tasks[] -> parse false");
+
+        // 逐项容错: 认不出 algo 的 task 跳过、presetId 无效的预置位跳过, 不丢整批
+        Json cmd = Json::object();
+        cmd["message_id"] = Json("t9-2");
+        Json tasks = Json::array();
+        Json t1 = Json::object();
+        t1["taskName"] = Json("bad-algo");
+        t1["cameraSipId"] = Json("s");
+        t1["cameraChannel"] = Json("ch1");
+        t1["alarmUpload"] = Json("u");
+        Json a1 = Json::array(); a1.push_back(Json("nope")); t1["algos"] = a1;
+        Json p1 = Json::array();
+        Json pp = Json::object(); pp["presetId"] = Json(2); p1.push_back(pp);
+        t1["presets"] = p1;
+        tasks.push_back(t1);
+        Json t2 = Json::object();
+        t2["taskName"] = Json("ok");
+        t2["cameraSipId"] = Json("s");
+        t2["cameraChannel"] = Json("ch1");
+        t2["alarmUpload"] = Json("u");
+        Json a2 = Json::array(); a2.push_back(Json("switchvalue")); t2["algos"] = a2;  // codec 已归一为小写
+        Json p2 = Json::array();
+        Json pGood = Json::object(); pGood["presetId"] = Json(3); p2.push_back(pGood);
+        Json pBad  = Json::object(); pBad["presetId"]  = Json(0); p2.push_back(pBad);
+        t2["presets"] = p2;
+        tasks.push_back(t2);
+        cmd["tasks"] = tasks;
+        InspectionBatch b3;
+        const bool ok3 = InspectionOrchestrator::parseInspectionBatch(cmd, b3);
+        check(ok3 && b3.tasks.size() == 1 && b3.tasks[0].taskName == "ok" &&
+              b3.tasks[0].presets.size() == 1 && b3.tasks[0].presets[0].presetSn == 3 &&
+              b3.tasks[0].presets[0].presetName == "预置位3",
+              "T9.4 invalid task/preset skipped individually (no whole-batch drop)");
+
+        Json sc = Json::object();
+        sc["message_id"] = Json("s-1");
+        Json st = Json::object();
+        st["taskName"] = Json("snap");
+        st["cameraSipId"] = Json("sip");
+        st["cameraChannel"] = Json("ch1");
+        st["uploadUrl"] = Json("http://u/upload");
+        st["presets"] = p2;                       // 3(有效) + 0(无效)
+        Json sts = Json::array(); sts.push_back(st);
+        sc["tasks"] = sts;
+        SnapshotBatch sb;
+        check(InspectionOrchestrator::parseSnapshotBatch(sc, sb) && sb.batchId == "s-1" &&
+              sb.tasks.size() == 1 && sb.tasks[0].uploadUrl == "http://u/upload" &&
+              sb.tasks[0].presets.size() == 1 && sb.tasks[0].presets[0].presetSn == 3,
+              "T9.5 parseSnapshotBatch -> typed batch (uploadUrl + valid presets only)");
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

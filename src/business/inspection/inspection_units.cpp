@@ -1,9 +1,9 @@
 // inspection_units.cpp — L2 下层：巡检的两个执行单元与预置位抓拍时序
 //
 // PresetCapturer  : gotoPreset -> 驻留 -> snapshot -> 清晰度重试 -> ECC 偏移 -> 帧回池
-// YyCaptureUnit   : 消费 cmd/yy-run，按 presets 顺序逐物理位执行，回流 evt/yy-captured
-// YyInferUnit     : 消费 cmd/yy-infer，IInspector 的唯一调用者，回流 evt/yy-recognized
-// 两个单元都只认 topic，不读编排者的内部状态；帧的移交/归还在消息边界上一进一出。
+// YyCaptureUnit   : 消费 RunRequest，按 presets 顺序逐物理位执行，回流 CapturedEvent
+// YyInferUnit     : 消费 InferRequest，IInspector 的唯一调用者，回流 RecognizedEvent
+// 两个单元都只认强类型消息(inspection_flow.h)，不读编排者的内部状态；帧的移交/归还在队列边界上一进一出。
 #include "iotbox/business/business.h"
 
 #include "iotbox/core/logx.h"
@@ -128,17 +128,15 @@ void YyCaptureUnit::attach(DeviceManager* devices, IDeviceControlService* ctl, D
     capturer_.attach(cam, ctl, cameraId, pool, cfg, offset, clarity);
 }
 
-void YyCaptureUnit::handleNow(Task& t) {
-    if (t.payload.topic != topics::kCmdYyRun || !t.payload.json) return;
-    const std::uint32_t e = static_cast<std::uint32_t>(t.payload.json->at("epoch").asInt(0));
-    if (e < epoch_.load()) return;      // 队列里残留的旧 Route(已被新任务/停止作废)
-    abortReq_.store(false);             // 新路线开始: 清掉上一任务遗留的中止标志
-    doRun(*t.payload.json);
+void YyCaptureUnit::handleNow(RunRequest& req) {
+    if (req.epoch < epoch_.load()) return;      // 队列里残留的旧 Route(已被新任务/停止作废)
+    abortReq_.store(false);                     // 新路线开始: 清掉上一任务遗留的中止标志
+    doRun(req);
 }
 
 // "bus 2..13" / "bus 17..28 + 122..127": 组内 busId 常不连续(preset4 = 17..28 + 122..127),
 //   逐段压缩比 "bus 17..127" 更不容易被读成 111 个点; 空组给 "bus -"。
-static std::string pointsSpan(Json& points) {
+static std::string pointsSpan(const std::vector<InspectionPoint>& points) {
     const std::size_t n = points.size();
     if (n == 0) return "bus -";
     std::string out = "bus ";
@@ -147,17 +145,16 @@ static std::string pointsSpan(Json& points) {
     for (std::size_t i = 1; i <= n; ++i) {
         bool segEnd = (i == n);
         if (!segEnd) {
-            const std::int64_t cur  = points[i].at("busId").asInt(0);
-            const std::int64_t prev = points[i - 1].at("busId").asInt(0);
+            const int cur  = points[i].busId;
+            const int prev = points[i - 1].busId;
             segEnd = (cur != prev + 1);
         }
         if (!segEnd) continue;
-        const std::int64_t lo = points[segStart].at("busId").asInt(0);
-        const std::int64_t hi = points[i - 1].at("busId").asInt(0);
+        const int lo = points[segStart].busId;
+        const int hi = points[i - 1].busId;
         char buf[48];
-        if (lo == hi) std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(lo));
-        else std::snprintf(buf, sizeof(buf), "%lld..%lld",
-                           static_cast<long long>(lo), static_cast<long long>(hi));
+        if (lo == hi) std::snprintf(buf, sizeof(buf), "%d", lo);
+        else std::snprintf(buf, sizeof(buf), "%d..%d", lo, hi);
         if (!firstSeg) out += " + ";
         out += buf;
         firstSeg = false;
@@ -166,51 +163,47 @@ static std::string pointsSpan(Json& points) {
     return out;
 }
 
-// 一帧的移交只有一次机会: 句柄随 evt/yy-captured 转交编排者, 队列满则当场归池。
+// 一帧的移交只有一次机会: 句柄随 CapturedEvent 转交编排者, 队列满/拒绝则当场归池。
 //   不带 points: 点表留在编排者自己的 ChannelRoute 里, 这条事件只描述"哪个位、拍成没、偏多少"。
 static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
                          const std::string& routeId, int ch, int sn,
                          const CaptureOutcome& out) {
-    Task ev;
-    ev.type = MsgType::EVENT;
-    ev.payload.topic = topics::kEvtYyCaptured;
-    Json r = Json::object();
-    r["routeId"]  = Json(routeId);
-    r["presetSn"] = Json(static_cast<std::int64_t>(sn));
-    r["channel"]  = Json(static_cast<std::int64_t>(ch));
-    r["ok"]       = Json(out.ok);
-    r["clarity"]  = Json(static_cast<double>(out.meta.clarity));
-    r["attempts"] = Json(static_cast<std::int64_t>(out.meta.attempts));
-    r["dx"]       = Json(static_cast<double>(out.meta.dx));
-    r["dy"]       = Json(static_cast<double>(out.meta.dy));
-    ev.payload.json = makeJson(std::move(r));
-    if (out.ok) packHandle(ev, out.frame);
-    const int posted = orch ? orch->post(ev) : -1;
+    CapturedEvent ev;
+    ev.routeId  = routeId;
+    ev.channel  = ch;
+    ev.presetSn = sn;
+    ev.ok       = out.ok;
+    ev.attempts = out.meta.attempts;
+    ev.clarity  = out.meta.clarity;
+    ev.dx       = out.meta.dx;
+    ev.dy       = out.meta.dy;
+    if (out.ok) ev.frame = out.frame;
+    const int posted = orch ? orch->post(OrchMessage(ev)) : -1;
     if (posted != 0 && out.ok && pool) pool->release(out.frame);   // 队列满/无编排者: 归还句柄
 }
 
-void YyCaptureUnit::doRun(Json& p) {
-    const std::string routeId = p.at("routeId").asString("");
-    const int ch = static_cast<int>(p.at("channel").asInt(1));
-    Json& presets = p["presets"];
+void YyCaptureUnit::doRun(const RunRequest& req) {
+    const std::string& routeId = req.routeId;
+    const int ch = (req.channel > 0) ? req.channel : 1;
+    const std::vector<InspectionPreset>& presets = req.presets;
 
     // 整条路线在本线程顺序执行; 每个物理预置位之间检查中止标志(编排者跨线程直接置位)。
-    // groups 已由编排者按 presetSn 归并: 一个 group = 一次 goto/抓图/ECC/推理,
+    // presets 已由编排者按 presetSn 归并: 一个 preset = 一次 goto/抓图/ECC/推理,
     //   其下 points 是该物理位要判定的业务点(1~18 个)。一帧只服务一次推理, 无需按点数 retain。
     // i 声明在循环外: 中止时它就是已处理的组数, 收口日志不必再养一个计数器。
     std::size_t i = 0, served = 0;
     for (; i < presets.size(); ++i) {
         if (abortReq_.load()) break;
-        Json& g = presets[i];
-        const int sn = static_cast<int>(g.at("presetSn").asInt());
-        const std::size_t nPts = static_cast<std::size_t>(g["points"].size());
+        const InspectionPreset& g = presets[i];
+        const int sn = g.presetSn;
+        const std::size_t nPts = g.points.size();
 
         // 进度行: 采图是整条流程最慢的一段(秒级), 没有这行就只能等 route 收口才知道卡在哪
         logx::info("capture", "(%zu/%zu) preset %d: %zu point(s) %s, goto/snapshot...",
-                   i + 1, presets.size(), sn, nPts, pointsSpan(g["points"]).c_str());
+                   i + 1, presets.size(), sn, nPts, pointsSpan(g.points).c_str());
         served += nPts;
 
-        const auto out = capturer_.capturePreset(ch, sn, g.at("standardImg").asString(""));
+        const auto out = capturer_.capturePreset(ch, sn, g.standardImg);
         if (out.ok) ++captured_;
         emitCaptured(orch_, pool_, routeId, ch, sn, out);
     }
@@ -225,13 +218,10 @@ void YyCaptureUnit::doRun(Json& p) {
 //  永耀推理单元: IInspector 的唯一调用者(仿真 Mock / 真机 RKNN)
 // ==================================================================
 void YyInferUnit::init(RuntimeManager& rt) {
-    WorkerUnitBase::init(rt);
+    TypedUnitBase<InferRequest>::init(rt);
     if (input_) {
-        input_->setDiscardHook([this](Task& t) {
-            if (t.payload.topic == topics::kCmdYyInfer) {
-                const FrameHandle h = unpackHandle(t);
-                if (h && pool_) pool_->release(h);
-            }
+        input_->setDiscardHook([this](InferRequest& r) {
+            if (r.frame && pool_) pool_->release(r.frame);
         });
     }
 }
@@ -242,48 +232,25 @@ void YyInferUnit::attach(FrameBlockPool* pool, IInspector* insp, InspectionOrche
     orch_      = orch;
 }
 
-void YyInferUnit::handleNow(Task& t) {
-    if (t.payload.topic != topics::kCmdYyInfer || !t.payload.json) return;
-    Json& p = *t.payload.json;
-    const std::string routeId = p.at("routeId").asString("");
-    const int sn    = static_cast<int>(p.at("presetSn").asInt());
-    const int ch    = static_cast<int>(p.at("channel").asInt(1));
-    const float dx  = static_cast<float>(p.at("dx").asNumber());
-    const float dy  = static_cast<float>(p.at("dy").asNumber());
-    const FrameHandle fh = unpackHandle(t);
+void YyInferUnit::handleNow(InferRequest& req) {
+    const FrameHandle fh = req.frame;
 
     std::vector<YyRecognition> recs;
-    if (inspector_ && pool_ && fh) inspector_->recognize(ch, sn, fh, *pool_, recs);
-    // 帧不在这里归还: 报告要画框出图, 句柄随 evt/yy-recognized 转交编排者, 由它统一 release。
+    if (inspector_ && pool_ && fh) inspector_->recognize(req.channel, req.presetSn, fh, *pool_, recs);
+    // 帧不在这里归还: 报告要画框出图, 句柄随 RecognizedEvent 转交编排者, 由它统一 release。
 
     // 识别框保持原始(抓图域)坐标: 偏移只在 judge 里扣一次, 避免双重平移
-    Task ev;
-    ev.type = MsgType::EVENT;
-    ev.payload.topic = topics::kEvtYyRecognized;
-    Json r = Json::object();
-    r["routeId"]  = Json(routeId);
-    r["presetSn"] = Json(static_cast<std::int64_t>(sn));
-    r["channel"]  = Json(static_cast<std::int64_t>(ch));
-    r["dx"]       = Json(static_cast<double>(dx));
-    r["dy"]       = Json(static_cast<double>(dy));
+    RecognizedEvent ev;
+    ev.routeId  = req.routeId;
+    ev.channel  = req.channel;
+    ev.presetSn = req.presetSn;
+    ev.dx       = req.dx;
+    ev.dy       = req.dy;
+    ev.frame    = fh;
+    ev.recs     = std::move(recs);
     // 不带 points: 编排者按 presetSn 从自己的路线里取点表, 这里只回"识别出了什么"。
-    Json arr = Json::array();
-    for (const auto& rec : recs) {
-        Json o = Json::object();
-        o["cls"]   = Json(rec.cls);
-        o["score"] = Json(static_cast<double>(rec.score));
-        o["x1"]    = Json(static_cast<double>(rec.x1));
-        o["y1"]    = Json(static_cast<double>(rec.y1));
-        o["x2"]    = Json(static_cast<double>(rec.x2));
-        o["y2"]    = Json(static_cast<double>(rec.y2));
-        o["angle"] = Json(static_cast<double>(rec.angle));
-        arr.push_back(o);
-    }
-    r["recs"] = arr;
-    ev.payload.json = makeJson(std::move(r));
-    if (fh) packHandle(ev, fh);                   // 帧所有权转移给编排者(出图后释放)
     if (orch_) {
-        const int posted = orch_->post(ev);
+        const int posted = orch_->post(OrchMessage(ev));
         if (posted != 0 && fh && pool_) pool_->release(fh);   // 编排者队列满: 自己归还
     } else if (fh && pool_) {
         pool_->release(fh);

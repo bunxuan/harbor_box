@@ -26,6 +26,7 @@
 #include "iotbox/driver/driver.h"
 #include "iotbox/presentation/presentation.h"
 #include "iotbox/business/inspection_judge.h"   // 巡检判定/推理接口(仅依赖 driver/json)
+#include "iotbox/business/inspection_flow.h"    // 检查业务强类型契约(任务模型 + 单元间消息)
 
 namespace iotbox {
 
@@ -73,21 +74,27 @@ class IClarityEstimator;
 
 // ————————————————————————————————————————————————
 //  上层 · 编排者(单线程 actor)
-//  cmd/inspection(带 tasks[]) -> 折成 Route -> 令采图单元逐点拍 -> 令推理单元识别
-//  -> 判定 -> 上报 -> 推下一个预置位(全程事件回流驱动, 不阻塞)
+//  cmd/inspection(带 tasks[]) -> parseInspectionBatch -> beginBatch(强类型批次) -> 折成 Route
+//  -> 令采图单元逐点拍 -> 令推理单元识别 -> 判定 -> 上报 (全程事件回流驱动, 不阻塞)
+//  内部收件箱是强类型 variant(命令 + 采图/识别回流)，不再走 JSON + topic。
 // ————————————————————————————————————————————————
-class InspectionOrchestrator final : public WorkerUnitBase {
+class InspectionOrchestrator final : public TypedUnitBase<OrchMessage> {
 public:
-    UnitId id() const override { return id_; }
-    void   init(RuntimeManager& rt) override;             // 建输入队列
-    void   handleNow(Task& t) override;                   // cmd/inspection 与各单元回流
+    UnitId id() const { return id_; }
+    void   init(RuntimeManager& rt);                      // 建输入队列(丢弃识别事件时归还帧)
+    void   handleNow(OrchMessage& m);                     // 总线命令 / 采图回流 / 识别回流
+    void   submit(const Message& m);                      // 总线订阅适配: Message -> CommandMsg 入队
 
     // 装配期依赖注入(显式布线, 便于阅读依赖方向)
     void attach(RuntimeManager& rt, DeviceManager* dev, IMessageBus* bus,
                 DeviceControlService* control);
 
+    // —— 归一 JSON -> 强类型业务模型(纯结构校验, 不依赖标定表; 解析不过返回 false) ——
+    //   容错口径与旧实现一致: 个别 task/preset 字段无效只告警跳过该项, 不丢弃整批。
+    static bool parseInspectionBatch(const Json& json, InspectionBatch& out);
+    static bool parseSnapshotBatch(const Json& json, SnapshotBatch& out);
+
     // —— 巡检任务: 编排者只做"发号令+判定+上报", 采图/推理各是一个独立单元 ——
-    // cmd/inspection 载荷带 tasks[] 走此路径。
     // 单通道用法(演示/测试) + 多通道用法(每通道一个采图单元，各自独占线程)都支持。
     void attachInspectionUnits(YyCaptureUnit* cap, YyInferUnit* inf);
     void attachInspectionUnits(const std::vector<YyCaptureUnit*>& caps, YyInferUnit* inf);
@@ -119,37 +126,25 @@ private:
     struct ChannelRoute;                                   // 前向声明(方法签名先引用)
 
     // —— 巡检任务: Route 驱动(一次投整条路线, 采图单元按 waypoint 顺序执行) ——
-    //   采图不再"一步一乒乓": 编排者投一条 Route 即返回, 事件只用于判定/计数/上报。
-    void beginBatch(Json& cmdJson);                       // 把 tasks[] 折成 N 条 ChannelRoute 并下发
+    //   采图不再"一步一乒乓": 编排者投一条路线即返回, 事件只用于判定/计数/上报。
+    void beginBatch(const InspectionBatch& batch);        // 强类型批次 -> N 条 ChannelRoute 并下发
     // 图片采集(与巡检并列的一条线): 每个预置位产出一个截图点, 不查标定、不推理、不出报告。
     //   忙时直接丢弃(每天一次的例行采集, 抢不过正在跑的巡检, 明天还有)。
-    void beginSnapshotBatch(Json& cmdJson);
+    void beginSnapshotBatch(const SnapshotBatch& batch);
     bool dispatchRoute(ChannelRoute& r);                  // 按 localChannel 投给对应采图单元
-    void onCaptured(Task& t);                             // 收到帧 -> 投推理; 失败则计 skipped
-    void onRecognized(Task& t);                           // 收到识别 -> 判定 -> 上报 -> 计数
+    void onCaptured(CapturedEvent& ev);                   // 收到帧 -> 投推理; 失败则计 skipped
+    void onRecognized(RecognizedEvent& ev);               // 收到识别 -> 判定 -> 上报 -> 计数
     void markDone(const std::string& routeId);            // 该 route 的 judged+skipped 到齐?
     void abortRoutes();                                   // 停止: 通知各采图单元在 waypoint 边界退出
 
     // —— 任务状态(固化快照, 运行期不再读 payload) ——
     // 两级结构: 物理预置位(要转台/抓图/ECC/推理各一次) -> 其下的业务算法点(逐点判定+上报)。
-    // 这层归并在编排者做, 与任务里的下发顺序无关; 采图单元只照 groups 顺序执行。
-    struct ChannelPoint {
-        int         busId = 0;      // 业务侧ID(标定表 key / 上报归账)
-        std::string name;           // 业务点名(报告用)
-        // 截图点: 平台 algo 里带 Snapshot 时由 route 直接产出, 不查标定、不推理,
-        //   抓完图即上报(报告只带整帧原图)。与普通点可并存于同一预置位。
-        bool        snapshotOnly = false;
-    };
-    struct ChannelPreset {
-        int         presetSn = 0;   // 设备侧预置位号(goto 用)
-        std::string standardImg;    // 标准图路径/标签(offset 用)
-        std::vector<ChannelPoint> points;   // 同一物理位下的算法点
-    };
+    // 这层归并在编排者做, 与任务里的下发顺序无关; 采图单元只照 presets 顺序执行。
     struct ChannelRoute {
-        std::string taskId;         // 一条命令的任务号(message_id), 用于作废在途结果
+        std::string taskId;         // 一条命令的任务号(message_id#通道#task_name), 用于作废在途结果
         std::string taskName, sipId, channel, alarmUpload;
         int         localChannel = 1;
-        std::vector<ChannelPreset> presets;
+        std::vector<InspectionPreset> presets;
         std::size_t pointTotal = 0; // 本通道业务点总数(上报 success/total 的分母)
         // —— 图片采集专用(/snapshot_task_config) ——
         std::string imageUpload;    // 图片出口 URL; 空 = 回落到 config 的 snapshot_upload_url
@@ -163,11 +158,11 @@ private:
     };
 
     // 按 presetSn 取回本单元自己的点表: 事件里不再透传 points, 判定侧从这里取。
-    static const ChannelPreset* findPreset(const ChannelRoute& route, int presetSn);
+    static const InspectionPreset* findPreset(const ChannelRoute& route, int presetSn);
 
-    // 截图点(ChannelPoint::snapshotOnly)的上报收口: 不判定、不出框, 只挂整帧原图。
+    // 截图点(InspectionPoint::snapshotOnly)的上报收口: 不判定、不出框, 只挂整帧原图。
     //   plainB64 由调用方编一次后共用(同一预置位多个点不重复编码)。
-    void emitSnapshotPoint(RouteContext& st, int sn, const ChannelPoint& pt,
+    void emitSnapshotPoint(RouteContext& st, int sn, const InspectionPoint& pt,
                            const std::string& plainB64);
 
     // 把一个预置位的整帧 JPEG 传到检测服务(inspection/upload, Snapshot 专用); 无 uploader 时是空操作。
@@ -183,19 +178,19 @@ private:
 
     // 图片采集(/snapshot_task_config)的批次构建: 一个预置位 = 一个截图点。
     //   defaultUrl 是 config 里的默认出口，任务自带的 upload_url 优先。
-    void beginCaptureBatch(Json& cmdJson, const std::string& defaultUrl, const char* tag);
+    void beginCaptureBatch(const SnapshotBatch& batch, const std::string& defaultUrl, const char* tag);
 
-    // 一条平台 task -> 一条路线(纯数据变形: 拼 taskId、映射通道、按 algo 从标定展开点位)。
-    //   nullopt = 这条 task 在当前标定下没有可跑的点, 由 beginBatch 跳过。
-    std::optional<ChannelRoute> buildRoute(Json& task);
+    // 一条平台 task -> 一条路线(按标定表展开点位; 通道须在 camera.json 映射里, 否则告警跳过)。
+    //   nullopt = 这条 task 在当前标定/映射下没有可跑的点, 由 beginBatch 跳过。
+    std::optional<ChannelRoute> buildRoute(const InspectionTaskSpec& task);
 
     // 新协议: "预置位 + 算法" -> 该位要转到的号、要判的点(都从标定表算, 不看报文点表)
     static std::string standardImageOf(int localChannel, int sn,
                                        const std::unordered_map<std::string, YyCalibration>& cals,
                                        const std::string& root);
-    static std::vector<ChannelPoint> pointsOfPreset(int localChannel, int sn, unsigned mask,
-                                                    const std::string& presetName,
-                                                    const std::unordered_map<std::string, YyCalibration>& cals);
+    static std::vector<InspectionPoint> pointsOfPreset(int localChannel, int sn, unsigned mask,
+                                                       const std::string& presetName,
+                                                       const std::unordered_map<std::string, YyCalibration>& cals);
 
     std::vector<RouteContext>  routes_;     // 当前一批(一条命令可含多通道)
     std::string                batchId_;    // 当前任务号
@@ -286,26 +281,26 @@ private:
 };
 
 // ————————————————————————————————————————————————
-//  永耀采图单元(单线程): 一条 Route 的唯一执行者
-//  输入 cmd/yy-run {routeId, channel, presets[{presetSn, standardImg, points[{busId,name}]}]}
-//  -> 逐物理位 goto/驻留/抓图/清晰度重试/ECC -> 每个物理位 post 一条 evt/yy-captured{..., ok, metrics, points}
-//  回编排者(该位下的业务点由编排者逐点判定) -> 跑完回 1 号位。
+//  永耀采图单元(单线程): 一条路线的唯一执行者
+//  输入 RunRequest{epoch, routeId, channel, presets[]}(强类型队列)
+//  -> 逐物理位 goto/驻留/抓图/清晰度重试/ECC -> 每个物理位 post 一条 CapturedEvent 回编排者
+//     (该位下的业务点由编排者逐点判定) -> 跑完回 1 号位。
 //  requestAbort() 由编排者线程直接置位(原子)，本单元在 waypoint 边界退出，不在队列里排队等待。
 // ————————————————————————————————————————————————
-class YyCaptureUnit final : public WorkerUnitBase {
+class YyCaptureUnit final : public TypedUnitBase<RunRequest> {
 public:
-    UnitId id() const override { return id_; }
+    UnitId id() const { return id_; }
     void   attach(DeviceManager* devices, IDeviceControlService* ctl, DeviceId cameraId,
                   FrameBlockPool* pool, const HikConfig& cfg,
                   InspectionOrchestrator* orch,
                   IOffsetEstimator* offset = nullptr,
                   IClarityEstimator* clarity = nullptr);
-    void   handleNow(Task& t) override;                 // cmd/yy-run
+    void   handleNow(RunRequest& req) override;         // 一条路线
     void   requestAbort() { abortReq_.store(true); }    // 最新任务覆盖旧任务 / 停止
     void   setEpoch(std::uint32_t e) { epoch_.store(e); } // 任务代数: 队列里更老的 Route 直接丢弃
     std::size_t capturedCount() const { return captured_; }
 private:
-    void doRun(Json& p);                                // 本单元线程内跑完整条 Route
+    void doRun(const RunRequest& req);                  // 本单元线程内跑完整条路线
     UnitId                 id_ = 0;
     InspectionOrchestrator* orch_ = nullptr;            // 事件回流目标
     PresetCapturer         capturer_;                   // 时序实现(goto/驻留/清晰度重试)
@@ -317,16 +312,16 @@ private:
 
 // ————————————————————————————————————————————————
 //  永耀推理单元(单线程; 真机按 NPU 核数扩线程, 同 DetectUnit 路线)
-//  输入 cmd/yy-infer {routeId,presetSn,channel,dx,dy,points[...]} + bytes=FrameHandle
-//  -> IInspector 识别一次(不做平移, 偏移由 judge 扣一次) -> post evt/yy-recognized 回编排者,
-//     帧句柄随消息转交(报告要画框出图), 由编排者判完全部业务点后 release。
+//  输入 InferRequest{routeId, presetSn, channel, dx, dy, frame}(强类型队列)
+//  -> IInspector 识别一次(不做平移, 偏移由 judge 扣一次) -> post RecognizedEvent 回编排者,
+//     帧句柄随事件转交(报告要画框出图), 由编排者判完全部业务点后 release。
 // ————————————————————————————————————————————————
-class YyInferUnit final : public WorkerUnitBase {
+class YyInferUnit final : public TypedUnitBase<InferRequest> {
 public:
-    UnitId id() const override { return id_; }
-    void   init(RuntimeManager& rt) override;           // 输入队列丢弃钩子: 归还被背压丢掉的帧
+    UnitId id() const { return id_; }
+    void   init(RuntimeManager& rt);                    // 输入队列丢弃钩子: 归还被背压丢掉的帧
     void   attach(FrameBlockPool* pool, IInspector* insp, InspectionOrchestrator* orch);
-    void   handleNow(Task& t) override;                 // cmd/yy-infer
+    void   handleNow(InferRequest& req) override;       // 一次识别请求
     FrameBlockPool* pool() const { return pool_; }      // 供编排者释放陈旧帧(停止时在途结果)
 private:
     UnitId                 id_ = 0;

@@ -137,8 +137,8 @@ int main(int argc, char** argv) {
     layer.setHttpClient(http);
 
     std::size_t reports = 0;
-    bus.subscribe(topics::kCmdInspection, orch.inputQueue());
-    bus.subscribe(topics::kCmdSnapshot,   orch.inputQueue());   // 图片采集(只传图, 不判定)
+    bus.subscribe(topics::kCmdInspection, [&orch](const Message& m) { orch.submit(m); });
+    bus.subscribe(topics::kCmdSnapshot,   [&orch](const Message& m) { orch.submit(m); });   // 图片采集(只传图, 不判定)
     bus.subscribe(topics::kCmdInspectionStop, [&orch](const Message&) { orch.requestStop(); });
     bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) {
         ++reports;

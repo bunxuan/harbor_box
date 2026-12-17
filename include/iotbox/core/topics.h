@@ -26,16 +26,10 @@ constexpr const char* kCmdInspectionStop = "cmd/inspection-stop";
 constexpr const char* kCmdSnapshot       = "cmd/snapshot";
 
 // ==================================================================
-//  巡检：内部回流（编排者 <-> 单元）
+//  巡检：内部回流
 // ==================================================================
-// 编排者 -> 采图单元：一条 ChannelRoute 一次入队
-constexpr const char* kCmdYyRun          = "cmd/yy-run";
-// 采图 -> 推理：帧所有权随消息转移
-constexpr const char* kCmdYyInfer        = "cmd/yy-infer";
-// 采图单元回流：成功带 FrameHandle；失败表示该物理预置位整组跳过
-constexpr const char* kEvtYyCaptured     = "evt/yy-captured";
-// 推理单元回流：识别结果
-constexpr const char* kEvtYyRecognized   = "evt/yy-recognized";
+// 编排者 <-> 采图/推理 单元之间走强类型队列(business/inspection_flow.h)，
+//   不再占用总线主题；这里只保留判定后的报告主题(需经 MessageBus 交给 L1 egress)。
 // 判定后的报告 -> 订阅方交给 L1 egress
 constexpr const char* kEvtInspectionReport = "evt/inspection-report";
 
