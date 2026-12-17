@@ -52,14 +52,8 @@ void InspectionOrchestrator::onCaptured(CapturedEvent& ev) {
         return;
     }
 
-    // —— 整组都是截图点(algo 只有 Snapshot): 不推理, 抓完这一帧直接上报 ——
-    //   判据看整组而不是单点: 组里只要有一个真算法点, 还是得走一次推理,
-    //   截图点届时在 onRecognized 里被跳过判定即可。
-    bool allSnapshot = !grp->points.empty();
-    for (const auto& pt : grp->points) {
-        if (!pt.snapshotOnly) { allSnapshot = false; break; }
-    }
-    if (allSnapshot) {
+    // —— Snapshot 组(平台发 Snapshot 不会混别的 algo): 不推理, 抓完这一帧直接上传 ——
+    if (!grp->points.empty() && grp->points.front().snapshotOnly) {
         std::string plainB64;
         if (imageEncoder_ && fh && framePool_)
             imageEncoder_->encode(fh, *framePool_, false, 0.f, 0.f, 0.f, 0.f,
@@ -123,15 +117,8 @@ void InspectionOrchestrator::onRecognized(RecognizedEvent& ev) {
         return plainB64;
     };
 
-    bool uploaded = false;      // 同一预置位只传一张图(混合 algo 时截图点也只一个)
     for (std::size_t k = 0; k < pts.size(); ++k) {
-        // 截图点: 本组还有别的算法点, 推理照跑了一次, 但这一条不判定, 直接挂整帧原图。
-        if (pts[k].snapshotOnly) {
-            if (!uploaded) { uploaded = true; uploadSnapshotFrame(fh, ch, sn, st->route.imageUpload); }
-            emitSnapshotPoint(*st, sn, pts[k], plainImage());
-            continue;
-        }
-
+        // Snapshot 组在 onCaptured 已直接上传, 不会进推理/判定; 走到这里的都是判定点。
         const int bus = pts[k].busId;
         const std::string name = pts[k].name;   // beginBatch 已兜底成 "预置位<bus>"
 

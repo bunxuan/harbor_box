@@ -43,17 +43,13 @@ struct InspectionBatch {
     std::vector<InspectionTaskSpec> tasks;
 };
 
-// 一条图片采集任务（/snapshot_task_config）
-struct SnapshotTaskSpec {
-    std::string taskName;
-    std::string cameraSipId;
-    std::string cameraChannel;
-    std::string uploadUrl;           // 空 = 回落 config 的 snapshot_upload_url
-    std::vector<PresetRef> presets;
-};
+// 一份图片采集命令（/snapshot_task_config）。
+//   不再携带点位表：kCmdSnapshot 固定拍"全部摄像头 × 各自全部预置位"（见 beginSnapshotBatch），
+//   命令里只保留批次号与可选出口地址/任务名。
 struct SnapshotBatch {
     std::string batchId;
-    std::vector<SnapshotTaskSpec> tasks;
+    std::string taskName;
+    std::string uploadUrl;           // 空 = 回落 config 的 snapshot_upload_url
 };
 
 // ==================================================================

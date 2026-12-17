@@ -207,39 +207,20 @@ Json YongYaoCodec::normalizeTasks(Json& taskConfig) {
     return tasks;
 }
 
-// —— task_config[] -> tasks[]：采集任务的归一（字段比巡检少得多） ——
-//   没有 algo / alarm_upload / preset_bus_id：这条线的产物是"图 + 通道 + 预置位号"。
-//   upload_url 缺失时保留空串，运行期回落到 config.json 的 snapshot_upload_url。
+// —— task_config[] -> tasks[]：采集任务的归一（只留字段，不带点位表） ——
+//   kCmdSnapshot 固定拍"全部摄像头 × 全部预置位"，报文的 camera_channel / preset_list 不再参与执行；
+//   字段缺失也保留这条任务（至少 upload_url 可能有用）。upload_url 缺失留空，运行期回落 config。
 Json YongYaoCodec::normalizeSnapshotTasks(Json& taskConfig) {
     Json tasks = Json::array();
     Json& tc = taskConfig;
     if (!tc.isArray()) return tasks;
     for (std::size_t i = 0; i < tc.size(); ++i) {
         Json& t = tc[i];
-        const std::string channel = t.at("camera_channel").asString("");
-        if (channel.empty()) {                    // 没有通道号就不知道传给谁，整条拒收
-            ++rejectedTasks_;
-            continue;
-        }
         Json task = Json::object();
         task["taskName"]      = Json(scalar(t.at("task_name")));
         task["cameraSipId"]   = Json(t.at("camera_sip_id").asString(""));
-        task["cameraChannel"] = Json(channel);
+        task["cameraChannel"] = Json(t.at("camera_channel").asString(""));
         task["uploadUrl"]     = Json(t.at("upload_url").asString(""));
-
-        Json presets = Json::array();
-        Json& pl = t["preset_list"];
-        if (pl.isArray()) {
-            for (std::size_t k = 0; k < pl.size(); ++k) {
-                Json& src = pl[k];
-                Json p = Json::object();
-                p["presetId"]   = Json(scalarInt(src.at("preset_id")));
-                p["presetName"] = Json(src.at("preset_name").asString(""));
-                presets.push_back(p);
-            }
-        }
-        task["presetCount"] = Json(static_cast<std::int64_t>(presets.size()));
-        task["presets"]     = presets;
         tasks.push_back(task);
     }
     return tasks;

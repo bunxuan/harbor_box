@@ -9,6 +9,7 @@
 
 #include "iotbox/core/logx.h"
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <unordered_map>
@@ -113,26 +114,12 @@ bool InspectionOrchestrator::parseSnapshotBatch(const Json& json, SnapshotBatch&
     Json tasks = json.at("tasks");
     if (!tasks.isArray()) return false;
     out.batchId = json.at("message_id").asString("");
-
+    // kCmdSnapshot 固定拍全部摄像头全部预置位，不读任务的通道/预置位表；
+    //   这里只从 tasks[] 里取第一个非空的出口地址与任务名（老报文带这些字段，新报文可能没有）。
     for (std::size_t i = 0; i < tasks.size(); ++i) {
         Json t = tasks[i];
-        SnapshotTaskSpec spec;
-        spec.taskName      = t.at("taskName").asString("");
-        spec.cameraSipId   = t.at("cameraSipId").asString("");
-        spec.cameraChannel = t.at("cameraChannel").asString("");
-        spec.uploadUrl     = t.at("uploadUrl").asString("");
-        if (spec.cameraChannel.empty()) {
-            logx::warn("orchestrator", "snapshot task %s: cameraChannel 为空 -> 跳过",
-                       spec.taskName.c_str());
-            continue;
-        }
-        spec.presets = parsePresets(t.at("presets"), "snapshot", spec.taskName);
-        if (spec.presets.empty()) {
-            logx::warn("orchestrator", "snapshot task %s: 没有有效预置位 -> 跳过",
-                       spec.taskName.c_str());
-            continue;
-        }
-        out.tasks.push_back(std::move(spec));
+        if (out.taskName.empty())  out.taskName  = t.at("taskName").asString("");
+        if (out.uploadUrl.empty()) out.uploadUrl = t.at("uploadUrl").asString("");
     }
     return true;
 }
@@ -163,13 +150,14 @@ std::vector<InspectionPoint> InspectionOrchestrator::pointsOfPreset(
         const std::unordered_map<std::string, YyCalibration>& cals) {
     std::vector<InspectionPoint> pts;
 
-    // 截图点不查标定表：平台说这个位要 Snapshot，有没有标定点都得转过去拍一张。
+    // 平台下发 Snapshot 时不会混别的 algo：直接出一个截图点，不查标定表、不推理。
     if (mask & InspectionJudge::kAlgoSnapshot) {
         InspectionPoint pt;
         pt.busId = 0;                    // 无业务点，报告里 preset_bus_id = 0
         pt.name  = presetName;
         pt.snapshotOnly = true;
         pts.push_back(std::move(pt));
+        return pts;
     }
 
     for (const auto& kv : cals) {
@@ -290,20 +278,14 @@ void InspectionOrchestrator::beginBatch(const InspectionBatch& batch) {
     for (auto& st : routes_) dispatchRoute(st.route);
 }
 
-// 图片采集(/snapshot_task_config)：一条 task -> 一条 ChannelRoute（每个预置位一个截图点）。
-//   与巡检 buildRoute 的区别：不查标定表、不算 algo 掩码、不取标准图 ——
-//   这条线的产物只是"图 + 通道 + 预置位号"，判不判由平台另说。
-//   忙时直接丢弃：云台只有一个，插进正在跑的巡检会互相打断，而采集是每天一次的例行事。
+// 图片采集(/snapshot_task_config)：固定拍"全部摄像头 × 各自全部预置位"。
+//   摄像头 = camera.json 映射表(channelMap_) 里的全部通道；预置位 = 标定表里该通道的 distinct presetSn。
+//   每个预置位一个截图点，只传图、不出判定报告；忙时直接丢弃(云台只有一个，不打断在跑的巡检)。
 void InspectionOrchestrator::beginSnapshotBatch(const SnapshotBatch& batch) {
-    beginCaptureBatch(batch, snapshotUploadUrl_, "snapshot");
-}
-
-void InspectionOrchestrator::beginCaptureBatch(const SnapshotBatch& batch,
-                                               const std::string& defaultUrl, const char* tag) {
     std::lock_guard<std::recursive_mutex> g(mtx_);
     if (phase_ != InspPhase::IDLE && phase_ != InspPhase::DONE) {
-        logx::warn("orchestrator", "cmd/%s dropped: busy (phase=%d, processed=%zu)",
-                   tag, static_cast<int>(phase_), processedCount_);
+        logx::warn("orchestrator", "cmd/snapshot dropped: busy (phase=%d, processed=%zu)",
+                   static_cast<int>(phase_), processedCount_);
         return;
     }
     abortRoutes();
@@ -312,55 +294,61 @@ void InspectionOrchestrator::beginCaptureBatch(const SnapshotBatch& batch,
     if (batchId_.empty()) batchId_ = std::to_string(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
+    const std::string uploadUrl = batch.uploadUrl.empty() ? snapshotUploadUrl_ : batch.uploadUrl;
+    if (uploadUrl.empty())
+        logx::warn("orchestrator", "snapshot: 没有 upload_url（config snapshot_upload_url 也为空）-> 只拍不上传");
 
-    for (const SnapshotTaskSpec& spec : batch.tasks) {
-        ChannelRoute r;
-        r.taskName    = spec.taskName;
-        r.sipId       = spec.cameraSipId;
-        r.channel     = spec.cameraChannel;
-        r.imageUpload = spec.uploadUrl;                   // 空 = 回落全局配置
-        r.captureOnly = true;                             // 只传图, 不出判定报告
-        r.taskId = batchId_ + "#" + tag + "#" + r.channel;
-        if (!r.taskName.empty()) r.taskId += "#" + r.taskName;
-        auto cm = channelMap_.find(r.channel);
-        if (cm == channelMap_.end()) {
-            logx::warn("orchestrator", "%s task %s: 通道 %s 不在 camera.json 映射里 -> 跳过",
-                       tag, r.taskName.c_str(), r.channel.c_str());
+    for (const auto& kv : channelMap_) {
+        const std::string& chName = kv.first;
+        const int localCh = kv.second;
+
+        // 该摄像头要拍的全部预置位 = 标定表里该通道出现过的 presetSn（去重升序）
+        std::vector<int> sns;
+        for (const auto& ckv : calibrations_) {
+            const YyCalibration& c = ckv.second;
+            if (c.localChannel != localCh) continue;
+            const int sn = (c.presetSn > 0) ? c.presetSn : c.busId;
+            if (sn > 0) sns.push_back(sn);
+        }
+        std::sort(sns.begin(), sns.end());
+        sns.erase(std::unique(sns.begin(), sns.end()), sns.end());
+        if (sns.empty()) {
+            logx::warn("orchestrator", "snapshot: 通道 %s 没有标定预置位 -> 跳过", chName.c_str());
             continue;
         }
-        r.localChannel = cm->second;
 
-        for (const PresetRef& pref : spec.presets) {
+        ChannelRoute r;
+        r.taskName     = batch.taskName;
+        r.channel      = chName;
+        r.localChannel = localCh;
+        r.imageUpload  = uploadUrl;
+        r.captureOnly  = true;                            // 只传图, 不出判定报告
+        r.taskId = batchId_ + "#snapshot#" + chName;
+        if (!r.taskName.empty()) r.taskId += "#" + r.taskName;
+        for (int sn : sns) {
             InspectionPreset gp;
-            gp.presetSn = pref.presetSn;
+            gp.presetSn = sn;
             InspectionPoint pt;
             pt.busId = 0;                                 // 采集没有业务点
-            pt.name  = pref.presetName;
+            pt.name  = "预置位" + std::to_string(sn);
             pt.snapshotOnly = true;
             gp.points.push_back(std::move(pt));
             r.presets.push_back(std::move(gp));
             ++r.pointTotal;
         }
-        if (r.presets.empty()) {
-            logx::warn("orchestrator", "%s task %s: 没有有效预置位 -> 跳过",
-                       tag, r.taskName.c_str());
-            continue;
-        }
-        // 出口地址：任务给了就用任务的，否则用 config 里对应接口的默认值
-        if (r.imageUpload.empty()) r.imageUpload = defaultUrl;
         RouteContext st;
         st.route = std::move(r);
         routes_.push_back(std::move(st));
     }
 
     if (routes_.empty()) {
-        logx::warn("orchestrator", "%s command %s has no executable preset", tag, batchId_.c_str());
+        logx::warn("orchestrator", "snapshot command %s has no executable preset", batchId_.c_str());
         return;
     }
     running_ = true;
     phase_ = InspPhase::MOVING;
-    logx::info("orchestrator", "%s command %s: %zu route(s) dispatched",
-               tag, batchId_.c_str(), routes_.size());
+    logx::info("orchestrator", "snapshot command %s: %zu camera route(s) dispatched (all presets each)",
+               batchId_.c_str(), routes_.size());
     for (auto& st : routes_) dispatchRoute(st.route);
 }
 

@@ -537,6 +537,7 @@ int main() {
         // preset 6 不设 scene -> type5 未检出 -> 照旧上报永耀
 
         bus.subscribe(topics::kCmdInspection, [&orch](const Message& m) { orch.submit(m); });
+        bus.subscribe(topics::kCmdSnapshot,   [&orch](const Message& m) { orch.submit(m); });
         bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) { layer.enqueueEgress(m); });
         capUnit.start();
         infUnit.start();
@@ -562,6 +563,29 @@ int main() {
         check(up.findKind(ImageUploadKind::SILENT, 5) == nullptr &&
               up.findKind(ImageUploadKind::SILENT, 6) == nullptr,
               "T8.6 below-low hit dropped; no-detection not sent to silent");
+
+        // —— kCmdSnapshot: 不看报文的 channel/preset 表, 固定拍全部已映射摄像头 × 各自全部标定预置位 ——
+        const std::string snapCmd =
+            "{\"event\":\"/snapshot_task_config\",\"message_id\":\"t8-snap\","
+            "\"task_config\":[{\"task_name\":77,\"upload_url\":\"http://snap.test/upload\"}]}";
+        layer.injectInbound(ProtocolId::MQTT, 1, toBytes(snapCmd));
+        std::this_thread::sleep_for(800ms);
+        int insUp = 0;
+        bool got2 = false, got3 = false, got5 = false, got6 = false, urlOk = true, bytesOk = true;
+        for (const auto& u : up.reqs) {
+            if (u.kind != ImageUploadKind::INSPECTION) continue;
+            ++insUp;
+            if (u.url != "http://snap.test/upload") urlOk = false;
+            if (u.len == 0 || u.captureTime.empty()) bytesOk = false;
+            if (u.presetSn == 2) got2 = true;
+            if (u.presetSn == 3) got3 = true;
+            if (u.presetSn == 5) got5 = true;
+            if (u.presetSn == 6) got6 = true;
+        }
+        check(insUp == 4 && got2 && got3 && got5 && got6 && urlOk && bytesOk,
+              "T8.7 kCmdSnapshot captures all calibrated presets of mapped camera and uploads image");
+        check(orch.reportCount() == 2,
+              "T8.8 snapshot capture line uploads only (no report to platform)");
 
         orch.stop();
         infUnit.stop();
@@ -632,14 +656,24 @@ int main() {
         st["cameraSipId"] = Json("sip");
         st["cameraChannel"] = Json("ch1");
         st["uploadUrl"] = Json("http://u/upload");
-        st["presets"] = p2;                       // 3(有效) + 0(无效)
         Json sts = Json::array(); sts.push_back(st);
         sc["tasks"] = sts;
         SnapshotBatch sb;
         check(InspectionOrchestrator::parseSnapshotBatch(sc, sb) && sb.batchId == "s-1" &&
-              sb.tasks.size() == 1 && sb.tasks[0].uploadUrl == "http://u/upload" &&
-              sb.tasks[0].presets.size() == 1 && sb.tasks[0].presets[0].presetSn == 3,
-              "T9.5 parseSnapshotBatch -> typed batch (uploadUrl + valid presets only)");
+              sb.taskName == "snap" && sb.uploadUrl == "http://u/upload",
+              "T9.5 parseSnapshotBatch -> batchId + uploadUrl (no preset list used)");
+
+        // 真实 /snapshot_task_config 可以没有 camera_channel / preset_list，照样能归一+解析
+        YongYaoCodec snapCodec;
+        Message sm;
+        snapCodec.feed(toBytes(
+            "{\"event\":\"/snapshot_task_config\",\"message_id\":4302,"
+            "\"task_config\":[{\"task_name\":1,\"upload_url\":\"http://u2/upload\"}]}"));
+        SnapshotBatch sb2;
+        check(snapCodec.decode(sm) &&
+              InspectionOrchestrator::parseSnapshotBatch(*sm.payload.json, sb2) &&
+              sb2.batchId == "4302" && sb2.uploadUrl == "http://u2/upload",
+              "T9.6 snapshot command without camera_channel/preset_list still decodes");
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

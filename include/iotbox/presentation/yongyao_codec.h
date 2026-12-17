@@ -32,7 +32,8 @@
 //
 //   关键约定：点表不在报文里。转台只看 preset_id（设备预置位号），
 //   该位下要判哪些点由 route 按 "presetId + algo" 从标定展开（见 inspection_route.cpp）。
-//   采集任务没有 algo 概念，每个预置位就是一个截图点。
+//   采集任务(/snapshot_task_config)固定拍"全部摄像头 × 各自全部预置位"（预置位取标定表），
+//   报文里的 camera_channel / preset_list 不再参与执行，upload_url 仍优先于 config 默认出口。
 //
 //   归一映射（永耀蛇形 → 框架统一 Message）：
 //     /polling_task_config  -> payload.topic = "cmd/inspection",  MsgType::COMMAND

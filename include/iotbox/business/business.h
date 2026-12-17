@@ -128,9 +128,6 @@ private:
     // —— 巡检任务: Route 驱动(一次投整条路线, 采图单元按 waypoint 顺序执行) ——
     //   采图不再"一步一乒乓": 编排者投一条路线即返回, 事件只用于判定/计数/上报。
     void beginBatch(const InspectionBatch& batch);        // 强类型批次 -> N 条 ChannelRoute 并下发
-    // 图片采集(与巡检并列的一条线): 每个预置位产出一个截图点, 不查标定、不推理、不出报告。
-    //   忙时直接丢弃(每天一次的例行采集, 抢不过正在跑的巡检, 明天还有)。
-    void beginSnapshotBatch(const SnapshotBatch& batch);
     bool dispatchRoute(ChannelRoute& r);                  // 按 localChannel 投给对应采图单元
     void onCaptured(CapturedEvent& ev);                   // 收到帧 -> 投推理; 失败则计 skipped
     void onRecognized(RecognizedEvent& ev);               // 收到识别 -> 判定 -> 上报 -> 计数
@@ -176,9 +173,9 @@ private:
     void uploadSilentResult(const FrameHandle& fh, int channel, int presetSn,
                             const std::string& resultText, float confidence);
 
-    // 图片采集(/snapshot_task_config)的批次构建: 一个预置位 = 一个截图点。
-    //   defaultUrl 是 config 里的默认出口，任务自带的 upload_url 优先。
-    void beginCaptureBatch(const SnapshotBatch& batch, const std::string& defaultUrl, const char* tag);
+    // 图片采集(/snapshot_task_config)：固定拍"全部摄像头 × 各自全部预置位"（预置位表取标定里的
+    //   distinct presetSn），每个预置位一个截图点；只传图、不出判定报告；忙时直接丢弃。
+    void beginSnapshotBatch(const SnapshotBatch& batch);
 
     // 一条平台 task -> 一条路线(按标定表展开点位; 通道须在 camera.json 映射里, 否则告警跳过)。
     //   nullopt = 这条 task 在当前标定/映射下没有可跑的点, 由 beginBatch 跳过。
