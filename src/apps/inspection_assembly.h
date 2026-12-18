@@ -10,6 +10,7 @@
 #include "iotbox/core/runtime.h"
 #include "iotbox/driver/driver.h"
 #include "iotbox/business/business.h"
+#include "iotbox/presentation/presentation.h"   // MessageBus / CurlCli*: 装配根才需要实现, 业务层不需要
 #include "iotbox/vision/clarity.h"
 #include "iotbox/vision/report_image.h"
 

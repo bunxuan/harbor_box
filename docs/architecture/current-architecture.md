@@ -10,7 +10,7 @@
 | L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | 协议端点、会话/鉴权、codec 归一、`MessageBus`、egress 邮箱与 HTTP 出口 | `PresentationLayer`、`YongYaoCodec`、`MessageBus`、`CurlCliImageUploader` |
 | L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告组装 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`InspectionJudge`、`PersonOrchestrator` |
 | L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`RockchipHal` |
-| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像 | `BlockArrayQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager` |
+| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约 | `BlockArrayQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
 | 配置/视觉/模型 | `include/iotbox/config/`、`vision/`、`business/inspection/`、`business/person/` | 统一配置装载、图像编解码/清晰度/ECC/标注、RKNN 模型封装 | `AppConfig`、`ImageCodec`、`RknnInspector`、`PersonInspector` |
 
 分层边界：
@@ -18,6 +18,7 @@
 - 外部协议只在 L1 归一成 `Message`（`payload.topic` + `payload.json`），经 `MessageBus` 进入 L2。
 - L2 与 L3 之间只通过 `IDevice` / `IFrameSource` 与服务接口交互；帧统一用 `FrameHandle` + `FrameBlockPool`。
 - 外部报告仍走 `MessageBus`（`evt/inspection-report`），由装配根接给 L1 egress 做 HTTP POST；MQTT 只收不发。
+- **依赖方向**：`business/` 不 include `presentation/`。业务需要的"投递能力"全部是 core 里的接口——`IMessageBus`（`core/messaging.h`）、`IImageUploader` / `IHttpClient` / `IReportEgress`（`core/egress.h`）；`presentation/` 反向实现它们（`MessageBus`、`CurlCliImageUploader`、`CurlCliHttpClient`、`PresentationLayer`）。只有装配根（`src/apps/inspection_assembly.h`）同时认识两边。
 
 ## 2. 并发模型
 

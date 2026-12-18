@@ -24,7 +24,8 @@
 #include "iotbox/core/queues.h"
 #include "iotbox/core/runtime.h"
 #include "iotbox/driver/driver.h"
-#include "iotbox/presentation/presentation.h"
+#include "iotbox/core/egress.h"      // IImageUploader: 传图能力
+#include "iotbox/core/messaging.h"   // IMessageBus: 业务只依赖"投递能力", 不依赖 presentation
 #include "iotbox/business/inspection_judge.h"   // 巡检判定/推理接口(仅依赖 driver/json)
 #include "iotbox/business/inspection_flow.h"    // 检查业务强类型契约(任务模型 + 单元间消息)
 

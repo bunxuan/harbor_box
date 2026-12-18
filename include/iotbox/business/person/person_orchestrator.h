@@ -9,11 +9,12 @@
 //   队列配 maxBlocks=1 + DISCARD_OLDEST —— 排队中的旧拍会被新拍覆盖（不补跑），
 //   等价于原来 workerLoop 的 "next < now 就 next = now"，不会补跑，且只跑最新一拍。
 //
-// 上报不再自己起 egress 线程：组好 cameraAlarm JSON 后交给 L1
-// PresentationLayer::enqueueEgress，由 T-Egress 线程 POST，白拿邮箱背压/失败日志/dry-run。
+// 上报不再自己起 egress 线程：组好 cameraAlarm JSON 后交给 core 的 IReportEgress
+// （装配期注入 presentation 的 egress 邮箱），由 T-Egress 线程 POST，白拿邮箱背压/失败日志/dry-run。
 #ifndef IOTBOX_PERSON_ORCHESTRATOR_H
 #define IOTBOX_PERSON_ORCHESTRATOR_H
 
+#include "iotbox/core/egress.h"      // IReportEgress
 #include "iotbox/core/runtime.h"
 #include "iotbox/business/person/person_inspector.h"
 
@@ -29,8 +30,6 @@ namespace iotbox {
 
 class NvrDevice;
 class CurlCliNvrHttpClient;
-class IHttpClient;
-class PresentationLayer;
 
 struct PersonChannelCfg {
     int         channel = 1;             // NVR 本地通道号
@@ -87,7 +86,7 @@ public:
     // 装配期: 建 NVR + 加载模型（不叫 init，避免隐藏 IWorkerUnit::init(RuntimeManager&)）
     bool open(const PersonOptions& o, std::string& err);
 
-    void attachEgress(PresentationLayer* layer) { egress_ = layer; }   // 首选出口
+    void attachEgress(IReportEgress* egress) { egress_ = egress; }     // 首选出口(只入队)
     void attachHttp(IHttpClient* http) { http_ = http; }               // 没挂 layer 时兜底直连
     void setDumpDir(const std::string& d) { dumpDir_ = d; }            // 非空则每轮把带框帧落盘(联调)
     void requestStop() { stopReq_.store(true); }                       // 让在跑的 cycle 尽快退
@@ -110,7 +109,7 @@ private:
     std::unique_ptr<NvrDevice>            dev_;
     PersonInspector                       inspector_;
 
-    PresentationLayer* egress_ = nullptr;
+    IReportEgress*     egress_ = nullptr;
     IHttpClient*       http_   = nullptr;
     std::string        dumpDir_;             // 空 = 不落图(联调时把每轮带框帧存成 jpg)
 

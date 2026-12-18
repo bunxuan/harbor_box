@@ -23,6 +23,8 @@
 #include <vector>
 
 #include "iotbox/core/common.h"
+#include "iotbox/core/egress.h"      // IImageUploader 契约(本头的 CurlCliImageUploader 实现它)
+#include "iotbox/core/messaging.h"   // IMessageBus 契约在 core: 业务层只依赖它, 不依赖本头
 #include "iotbox/core/runtime.h"
 
 // libmosquitto 的 C 类型: 全局作用域前向声明, 公共头不引 mosquitto.h
@@ -238,15 +240,9 @@ private:
 };
 
 // ————————————————————————————————————————————————
-//  出站 HTTP 客户端：永耀报告是 POST 到任务里的 alarm_upload，不是 MQTT publish。
-//  生产实现换 libcurl/Boost.Beast + mTLS；demo/测试用 RecordingHttpClient 记录每次 POST。
+//  IHttpClient 契约已下沉到 core/egress.h（业务层与 person 链只依赖它）。
+//  这里只放实现：RecordingHttpClient（测试记录器）与 CurlCliHttpClient（生产）。
 // ————————————————————————————————————————————————
-class IHttpClient {
-public:
-    virtual ~IHttpClient() = default;
-    // 返回 HTTP 状态码；0 表示未发出/失败。body 为已编码好的 JSON 文本。
-    virtual int post(const std::string& url, const std::string& token, const std::string& body) = 0;
-};
 class RecordingHttpClient final : public IHttpClient {
 public:
     int post(const std::string& url, const std::string& token, const std::string& body) override {
@@ -274,30 +270,9 @@ private:
 //  两个接口字段不同，用 kind 区分：
 //    INSPECTION  /api/detection/inspection/upload —— 只要图 + 通道 + 预置位（图片归档）
 //    SILENT      /api/detection/silent/upload     —— 还要 result_text(服务端校验非空)
-//  与报告不同路：报告是"判定结论"走 alarm_upload，这里是"图 + 点位"入库。
-//  失败只记日志，不影响本次巡检的判定与报告。
+//  图片上传契约(ImageUploadKind / ImageUploadRequest / IImageUploader)已下沉到 core/egress.h：
+//  业务层只依赖"能传图"这个能力, 不依赖本头。这里只剩生产实现。
 // ————————————————————————————————————————————————
-enum class ImageUploadKind { INSPECTION, SILENT };
-
-struct ImageUploadRequest {
-    const std::uint8_t* jpeg = nullptr;     // 整帧 JPEG 原始字节
-    std::size_t         len  = 0;
-    std::string         channel;            // 通道号
-    int                 presetSn = 0;       // 设备预置位号(>0)
-    std::string         captureTime;        // "YYYY-MM-DD HH:MM:SS"，空则由服务端取
-    std::string         url;                // 完整地址；空 = 没有出口，直接返回 0
-    ImageUploadKind     kind = ImageUploadKind::INSPECTION;
-    std::string         resultText;         // SILENT 必填：服务端不接受空串
-    double              confidence = 0.0;   // SILENT 可选
-};
-
-class IImageUploader {
-public:
-    virtual ~IImageUploader() = default;
-    // 返回 HTTP 状态码，0 = 未发出/失败。
-    virtual int upload(const ImageUploadRequest& req) = 0;
-};
-
 // 生产实现：写临时 .jpg 后用 curl -F 传；地址由调用方每次给（任务级可覆盖）。
 class CurlCliImageUploader final : public IImageUploader {
 public:
@@ -309,6 +284,7 @@ private:
 
 // ————————————————————————————————————————————————
 //  统一消息总线: L1 与 L2 之间唯一通道(归一 Message 的发布/订阅)。
+//  接口 IMessageBus 在 core/messaging.h（业务层只依赖那个契约）；这里只放实现。
 //
 //  只有一条投递路径: publish 遍历订阅表快照、逐个调回调。
 //    "直通 / 换线程"是**订阅时**的选择, 不是总线运行期判断:
@@ -319,17 +295,6 @@ private:
 //  并发: COW 快照(订阅只在装配期发生, publish 高频且完全无锁) +
 //        每线程重入深度上限(防 handler 里再 publish 同一 topic 递归爆栈)。
 // ————————————————————————————————————————————————
-class IMessageBus {
-public:
-    using Handler = std::function<void(const Message&)>;
-    virtual ~IMessageBus() = default;
-    // 直通订阅: 回调在发布者线程执行
-    virtual void subscribe(const std::string& topic, Handler h) = 0;
-    // 队列订阅: 消息拷一份进对方队列, 由对方 Lane 的线程处理(隔离/背压)
-    virtual void subscribe(const std::string& topic, QueueHandle<Message> q) = 0;
-    virtual void publish(const Message& m) = 0;
-};
-
 class MessageBus final : public IMessageBus {
 public:
     void subscribe(const std::string& topic, Handler h) override;
@@ -351,7 +316,7 @@ private:
 // ————————————————————————————————————————————————
 //  表示层门面: 装配端点/codec/会话/鉴权/总线, 管理生命周期, 并串起收包->解析->鉴权->发布。
 // ————————————————————————————————————————————————
-class PresentationLayer final {
+class PresentationLayer final : public IReportEgress {
 public:
     void init(const JsonPtr& config, IMessageBus* bus, IAuthService* auth);  // 注册codec+建端点+绑bus
     void start();                                                            // 起 T1 网络I/O + T2 解析/路由 + T-Egress 上报线程
@@ -372,7 +337,7 @@ public:
     int  report(const Message& m);
     // G-1: 异步上报入队。总线直通订阅回调在"发布者(编排 actor)线程"上只把消息拷进邮箱即刻返回,
     //   真正的编码 + 网络 send 由本层 egress 线程完成 —— 网络 I/O 不再占用/阻塞巡检状态机线程。
-    void enqueueEgress(const Message& m);
+    void enqueueEgress(const Message& m) override;
     CodecRegistry&   codecs()   { return codecs_; }
     EndpointManager& endpoints(){ return endpoints_; }
 

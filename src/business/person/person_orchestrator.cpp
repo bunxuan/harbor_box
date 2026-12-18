@@ -4,7 +4,7 @@
 #include "iotbox/core/logx.h"
 #include "iotbox/core/topics.h"
 #include "iotbox/driver/driver.h"
-#include "iotbox/presentation/presentation.h"
+#include "iotbox/core/egress.h"      // IReportEgress / IHttpClient（契约在 core, 不引 presentation.h）
 #include "iotbox/vision/image_codec.h"
 
 #include <opencv2/imgcodecs.hpp>   // DEBUG_FRAME imread / NVR 字节 imdecode
