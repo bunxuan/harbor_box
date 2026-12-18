@@ -1,6 +1,6 @@
 # RK3568/3588 边缘巡检盒子 — 软件框架源码（方案 C：媒体即设备）
 
-配套《RK3568_3588边缘巡检盒子_软件架构设计_V1.0.docx》与 `docs/` 下三份设计文档的**完整 C++17 源码**。
+配套《RK3568_3588边缘巡检盒子_软件架构设计_V1.0.docx》与 `docs/` 下的**完整 C++17 源码**（文档索引见 [docs/README.md](docs/README.md)：`architecture/` 为现行实现，`design-history/` 为历史设计存档）。
 真实硬件/网络后端（NVR ISAPI / RKNN / MPP / RGA）通过 `IDevice`、`IFrameSource`、`IPlatformHal` 等接口接入；
 巡检链已在 RK3588 上跑真实 NVR 抓图 + RKNN 推理，person 链（人员闯入/安全帽/跌倒）独立走 NVR HTTP 抓图 + 双模型。
 
@@ -33,7 +33,8 @@ src/              —— 各层 .cpp 实现（与 include 同构，apps 放可�
 CMakeLists.txt    —— 静态库 iotbox / iotbox_vision / iotbox_rknn；入口 iotbox_inspect / iotbox_replay /
                     iotbox_lab / iotbox_config_dump / iotbox_offset_probe / iotbox_person_{main,lab,probe} / yongyao_test
 config/           —— 统一配置目录：config.json + camera/model/calibration + standard/ + person_*.json
-docs/             —— 架构设计文档 / 类交互设计 / 交互下钻设计 / app_config.md / person_probe 结果
+docs/             —— 文档索引 README.md；architecture/ 现行架构/消息流/资源生命周期；
+                    design-history/ 历史设计存档；运行手册.md / app_config.md / person_probe 结果
 ```
 
 ## 构建与运行
@@ -103,7 +104,7 @@ cmake --build build-arm -j
 
 ## RK3588/aarch64 并发加固（V1.1 修订）
 
-初版按 x86/强序心智写的并发，搬到 RK3588（Cortex-A76+A55，弱内存序）会暴露一批只有 ARM 才翻车的时序竞态。本次**按 aarch64 框架逐条加固**，接口与上层业务不动，只改并发实现与其注释。详见 `docs/交互下钻设计.md` 第五节。
+初版按 x86/强序心智写的并发，搬到 RK3588（Cortex-A76+A55，弱内存序）会暴露一批只有 ARM 才翻车的时序竞态。本次**按 aarch64 框架逐条加固**，接口与上层业务不动，只改并发实现与其注释。详见 [docs/design-history/交互下钻设计.md](docs/design-history/交互下钻设计.md) 第五节（历史存档）。
 
 | 编号 | 修的是什么（弱序隐患 → 修订） |
 |---|---|

@@ -1,3 +1,7 @@
+> ⚠️ **历史设计存档（不代表当前实现）**
+> 本文基于早期 `iotbox_arch` 项目写成，保留作设计反思记录；当前 `harbor_box` 的实现细节以现行文档与代码为准。
+> 现行架构见 [current-architecture.md](../architecture/current-architecture.md)，全部文档索引见 [docs/README.md](../README.md)。
+
 # 从设备接入到视觉闭环：一个边缘巡检盒子的架构设计与反思
 
 > 本文描述的是我在 `iotbox_arch` 中实际完成的工作：分层边界、帧生命周期、执行模型、预置位闭环，以及验证方式。
