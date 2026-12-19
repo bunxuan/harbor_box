@@ -13,6 +13,7 @@
 #ifndef IOTBOX_COMMON_H
 #define IOTBOX_COMMON_H
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,7 +53,7 @@ enum class ProtocolId  { MQTT, HTTP, WEBSOCKET, PRIVATE_TCP,        // L1 信令
                          RTSP, GB28181, ONVIF };                    // L3 媒体/现场协议
 enum class DeviceType  { CAMERA, NVR, PTZ, SENSOR, ACTUATOR, CHANNEL };
 enum class DeviceState { ONLINE, OFFLINE, FAULT, UNKNOWN };
-enum class DropPolicy  { DISCARD_OLDEST, DISCARD_NEWEST, BLOCK };   // 背压策略显式(硬规约#5)
+enum class DropPolicy  { DISCARD_OLDEST, DISCARD_NEWEST, REJECT };   // 背压策略显式(硬规约#5)
 enum class Permission  { NONE, READ, CONTROL, OPERATOR, ADMIN };    // RBAC 五级角色
 enum class PlatformId  { RK3568, RK3576, RK3588, GENERIC };         // 芯片档位
 
@@ -109,13 +110,11 @@ struct Detection {
 
 // ————————————————————————————————————————————————
 //  统一资源结构：一个单元的"队列 + 线程"两要素画像。
-//  硬规约#2/#3/#4：块大小取 2 的幂、生产者/消费者各占 cache 线、
-//                 封顶块数替代无限增长、背压策略显式枚举 —— 全部落在这里的数值上。
+//  硬规约#4/#5：按元素条数封顶替代无限增长、背压策略显式枚举 —— 全部落在这里的数值上。
 // ————————————————————————————————————————————————
 struct QueueProfile {
-    std::uint32_t blockSize = 1024;          // 块数组每块容量，建议 2 的幂(硬规约#2)
-    std::uint32_t maxBlocks = 0;             // 块数封顶，0=不封顶(不推荐)；分档给出防 OOM
-    DropPolicy    drop      = DropPolicy::BLOCK;  // 队满策略：丢旧/丢新/阻塞(硬规约#5)
+    std::size_t capacity = 64;                 // 队列最多滞留元素条数(至少 1；分档给出防 OOM)
+    DropPolicy  drop     = DropPolicy::REJECT; // 队满策略：丢旧/丢新/拒绝入队(硬规约#5)
 };
 
 struct ThreadProfile {
@@ -129,7 +128,7 @@ struct UnitProfile {
     ThreadProfile thread;                     // 线程侧
 };
 
-// 整套画像：每个单元一份、结构完全一致；芯片差异只体现在数值(块大小/封顶/线程数)。
+// 整套画像：每个单元一份、结构完全一致；芯片差异只体现在数值(容量/线程数)。
 // 这就是"分档只换数据、不换代码"的落点：RuntimeManager 全程只认这个结构。
 struct ResourceProfileSet {
     PlatformId platform = PlatformId::GENERIC;
@@ -147,28 +146,29 @@ public:
     virtual ResourceProfileSet forPlatform(PlatformId p) const = 0;
 };
 
-// 内置默认档：RK3568(小内存, 减半) / RK3588(全量)。结构一致，只换数值。
+// 内置默认档：RK3568(小内存, 容量减半) / RK3588(全量)。结构一致，只换数值。
 class DefaultProfileProvider final : public IProfileProvider {
 public:
     ResourceProfileSet forPlatform(PlatformId p) const override {
         ResourceProfileSet s;
         s.platform = p;
         const bool small = (p == PlatformId::RK3568);
-        const std::uint32_t blk = small ? 256u : 1024u;   // 块大小(2 的幂)
-        const std::uint32_t cap = small ? 8u   : 24u;     // 队列封顶块数
-        // 统一的调参 lambda：把"结构一致、数值分档"这件事收敛到一处，避免散点魔数
-        auto tune = [&](UnitProfile& u, DropPolicy d, std::uint32_t initT) {
-            u.queue.blockSize = blk; u.queue.maxBlocks = cap;
-            u.queue.drop = d; u.thread.initThreads = initT;
+        // 统一的调参 lambda：把"结构一致、数值分档"这件事收敛到一处，避免散点魔数。
+        // capacity 是元素条数（不是块数）；巡检链用到的 orchestrator/stream/detect 均为 REJECT,
+        // 任务入队失败由投递方显式感知，不做静默丢旧。
+        auto tune = [&](UnitProfile& u, std::size_t cap, DropPolicy d, std::uint32_t initT) {
+            u.queue.capacity = cap;
+            u.queue.drop = d;
+            u.thread.initThreads = initT;
         };
-        tune(s.presentation, DropPolicy::DISCARD_OLDEST, 1);
-        tune(s.orchestrator, DropPolicy::BLOCK,          1);   // 指令不丢 -> 阻塞
-        tune(s.stream,       DropPolicy::DISCARD_OLDEST, 1);   // 实时预览 -> 丢旧保新
-        tune(s.detect,       DropPolicy::DISCARD_OLDEST, small ? 2u : 3u); // 唯一多线程单元
-        tune(s.control,      DropPolicy::BLOCK,          1);   // 控制指令不丢
-        tune(s.storageTs,    DropPolicy::BLOCK,          1);
-        tune(s.storageMedia, DropPolicy::DISCARD_NEWEST, 1);   // 存储来不过来就丢新, 保护已有
-        tune(s.storageLog,   DropPolicy::BLOCK,          1);
+        tune(s.presentation, small ? 64u  : 256u, DropPolicy::DISCARD_OLDEST, 1);  // 实时状态：丢旧保新
+        tune(s.orchestrator, small ? 64u  : 128u, DropPolicy::REJECT,          1);  // 命令/事件不静默丢
+        tune(s.stream,       small ? 16u  : 32u,  DropPolicy::REJECT,          1);  // 采图路线入队失败可感知
+        tune(s.detect,       small ? 8u   : 16u,  DropPolicy::REJECT, small ? 2u : 3u); // 唯一多线程单元
+        tune(s.control,      small ? 16u  : 32u,  DropPolicy::REJECT,          1);  // 控制指令不静默丢
+        tune(s.storageTs,    small ? 64u  : 256u, DropPolicy::REJECT,          1);
+        tune(s.storageMedia, small ? 16u  : 32u,  DropPolicy::DISCARD_NEWEST,  1);  // 存储来不过来就丢新, 保护已有
+        tune(s.storageLog,   small ? 128u : 512u, DropPolicy::REJECT,          1);
         return s;
     }
 };

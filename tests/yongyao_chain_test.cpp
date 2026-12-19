@@ -2,6 +2,7 @@
 //
 // 断言式测试, 与 demo(main.cpp 演示段) 解耦。运行: build/yongyao_test
 // 返回码: 0=全部通过, 1=存在失败(失败项逐条打印)。
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -674,6 +675,83 @@ int main() {
               InspectionOrchestrator::parseSnapshotBatch(*sm.payload.json, sb2) &&
               sb2.batchId == "4302" && sb2.uploadUrl == "http://u2/upload",
               "T9.6 snapshot command without camera_channel/preset_list still decodes");
+    }
+
+    // ============ T10. BoundedQueue：容量/背压/丢弃钩子/MPMC ============
+    std::printf("-- T10 BoundedQueue capacity / drop policies / MPMC --\n");
+    {
+        BoundedQueue<int> q(3, DropPolicy::REJECT);
+        check(q.watermark() == 0 && q.tryPush(1) && q.tryPush(2) && q.tryPush(3),
+              "T10.1 REJECT accepts up to element capacity");
+        check(!q.tryPush(4) && q.watermark() == 3,
+              "T10.2 REJECT rejects overflow with exact element-count bound");
+        int v = 0;
+        const bool p1 = q.waitPop(v, 10) && v == 1;
+        const bool p2 = q.waitPop(v, 10) && v == 2;
+        const bool p3 = q.waitPop(v, 10) && v == 3;
+        check(p1 && p2 && p3 && q.watermark() == 0,
+              "T10.3 FIFO order preserved");
+        check(!q.waitPop(v, 5), "T10.4 waitPop times out on empty queue");
+    }
+    {
+        BoundedQueue<int> q(3, DropPolicy::DISCARD_OLDEST);
+        std::vector<int> discarded;
+        BoundedQueue<int>* qp = &q;
+        q.setDiscardHook([&, qp](int& v) {
+            // 回调应已脱离队列锁：watermark() 能正常加锁返回（若锁内调用这里会死锁）
+            discarded.push_back(v);
+            (void)qp->watermark();
+        });
+        q.tryPush(1); q.tryPush(2); q.tryPush(3);
+        const bool ok4 = q.tryPush(4);
+        check(ok4 && q.watermark() == 3 && discarded.size() == 1 && discarded[0] == 1,
+              "T10.5 DISCARD_OLDEST evicts exactly oldest element and calls hook once");
+        int v = 0;
+        const bool fifo = q.waitPop(v, 10) && v == 2 &&
+                          q.waitPop(v, 10) && v == 3 &&
+                          q.waitPop(v, 10) && v == 4;
+        check(fifo, "T10.6 DISCARD_OLDEST keeps remaining elements in FIFO order");
+    }
+    {
+        BoundedQueue<int> q(2, DropPolicy::DISCARD_NEWEST);
+        int hookCalls = 0;
+        q.setDiscardHook([&](int&) { ++hookCalls; });
+        const bool a = q.tryPush(1) && q.tryPush(2);
+        const bool b = q.tryPush(3);
+        int v = 0;
+        check(a && !b && hookCalls == 0 && q.watermark() == 2 &&
+              q.waitPop(v, 10) && v == 1 && q.waitPop(v, 10) && v == 2,
+              "T10.7 DISCARD_NEWEST rejects incoming without hook or enqueue");
+    }
+    {
+        // 多生产者/多消费者：容量 64 下 2P 各 500 条、2C 全部收齐，不丢不重。
+        BoundedQueue<int> q(64, DropPolicy::REJECT);
+        constexpr int kPerProducer = 500;
+        constexpr int kTotal = 2 * kPerProducer;
+        std::atomic<int> consumed{0};
+        std::atomic<long long> sum{0};
+        auto producer = [&](int base) {
+            for (int i = 0; i < kPerProducer; ++i) {
+                while (!q.tryPush(base + i)) std::this_thread::yield();
+            }
+        };
+        auto consumer = [&]() {
+            int v = 0;
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (consumed.load() < kTotal && std::chrono::steady_clock::now() < deadline) {
+                if (q.waitPop(v, 20)) {
+                    sum.fetch_add(v);
+                    consumed.fetch_add(1);
+                }
+            }
+        };
+        std::thread p1(producer, 0), p2(producer, 1000);
+        std::thread c1(consumer), c2(consumer);
+        p1.join(); p2.join(); c1.join(); c2.join();
+        long long expect = 0;
+        for (int i = 0; i < kPerProducer; ++i) expect += i + (1000 + i);
+        check(consumed.load() == kTotal && sum.load() == expect && q.watermark() == 0,
+              "T10.8 MPMC: 2 producers x 500 through bounded queue, no loss/dup");
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

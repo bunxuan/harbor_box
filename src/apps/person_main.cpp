@@ -50,8 +50,7 @@ ResourceProfileSet personProfile() {
     ps.platform = PlatformId::GENERIC;
     UnitProfile up;
     up.kind = UnitKind::ORCHESTRATOR;
-    up.queue.blockSize = 1;
-    up.queue.maxBlocks = 1;
+    up.queue.capacity = 1;
     up.queue.drop     = DropPolicy::DISCARD_OLDEST;
     up.thread.initThreads = 1;
     ps.orchestrator = up;
@@ -161,7 +160,7 @@ int runForever(PersonOrchestrator& orch, PresentationLayer& layer, int intervalM
         task.type = MsgType::COMMAND;
         task.payload.topic = topics::kCmdPersonRun;
         if (orch.post(task) != 0)
-            std::fprintf(stderr, "[person] queue rejected (BLOCK 策略才会发生), 本拍未入队\n");
+            std::fprintf(stderr, "[person] post failed (input queue unavailable), 本拍未入队\n");
         // 分片 sleep: 让 Ctrl-C 在 100ms 内被看见，而不是等这一拍睡满
         const auto wake = std::chrono::steady_clock::now() + interval;
         while (!gStop.load() && std::chrono::steady_clock::now() < wake)

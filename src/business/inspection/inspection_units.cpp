@@ -178,7 +178,7 @@ static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
     ev.dx       = out.meta.dx;
     ev.dy       = out.meta.dy;
     if (out.ok) ev.frame = out.frame;
-    const int posted = orch ? orch->post(OrchMessage(ev)) : -1;
+    const int posted = orch ? orch->post(OrchMessage(std::move(ev))) : -1;
     if (posted != 0 && out.ok && pool) pool->release(out.frame);   // 队列满/无编排者: 归还句柄
 }
 
@@ -250,8 +250,8 @@ void YyInferUnit::handleNow(InferRequest& req) {
     ev.recs     = std::move(recs);
     // 不带 points: 编排者按 presetSn 从自己的路线里取点表, 这里只回"识别出了什么"。
     if (orch_) {
-        const int posted = orch_->post(OrchMessage(ev));
-        if (posted != 0 && fh && pool_) pool_->release(fh);   // 编排者队列满: 自己归还
+        const int posted = orch_->post(OrchMessage(std::move(ev)));
+        if (posted != 0 && fh && pool_) pool_->release(fh);   // 编排者队列满/拒绝: 自己归还
     } else if (fh && pool_) {
         pool_->release(fh);
     }

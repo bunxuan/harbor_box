@@ -371,10 +371,20 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
     req.routeId = r.taskId;
     req.channel = r.localChannel;
     req.presets = r.presets;
-    const int posted = cap->post(req);                  // 整条路线一次入队; 单元内部逐预置位执行
+    const int posted = cap->post(std::move(req));       // 整条路线一次入队; 单元内部逐预置位执行
     if (posted != 0) {
+        // 采图队列拒绝(容量/策略): 本路线全部计跳过并收口, 不能让路线永远停留在 MOVING。
         logx::warn("orchestrator", "route %s: capture unit queue rejected (channel %d)",
                    r.taskId.c_str(), r.localChannel);
+        for (auto& s : routes_) {
+            if (&s.route != &r) continue;
+            const std::size_t left = s.route.pointTotal - s.judged - s.skipped;
+            s.skipped += left;
+            abortedCount_ += left;
+            markDone(s.route.taskId);
+            break;
+        }
+        return false;
     }
     return true;
 }

@@ -4,7 +4,7 @@
 //   "单元 = 常驻线程上的顺序处理者；单元之间只经有界队列传数据，绝不共享可变状态。"
 //
 //   线程数在装配期由 ResourceProfile 定死，运行期不增不减、不改拓扑。
-//   过载的唯一出口是队列策略（DISCARD_OLDEST / DISCARD_NEWEST / BLOCK），不是加线程：
+//   过载的唯一出口是队列策略（DISCARD_OLDEST / DISCARD_NEWEST / REJECT），不是加线程：
 //   帧的截止期是毫秒级，改线程数的生效时间也是毫秒级，加线程只是把排队换个地方。
 //   需要"零入队"时，正确做法是把两个单元合并成一个（同一个 handleNow 内顺序调用），
 //   而不是引入同线程直通链路——那等于用"生产者被拖住"换掉"队列吸收抖动"。
@@ -96,7 +96,7 @@ class WorkerUnitBase : public IWorkerUnit {
 public:
     ~WorkerUnitBase() override { stop(); }
 
-    void init(RuntimeManager& rt) override;                  // 建输入队列(MPMC 块数组)
+    void init(RuntimeManager& rt) override;                  // 建输入队列(BoundedQueue, 可 MPMC)
     void configure(const UnitProfile& p) override { profile_ = p; }
 
     int  post(const Task& t) override;                       // 拷贝入队(生产者侧)
@@ -130,7 +130,7 @@ public:
 
     void configure(const UnitProfile& p) { profile_ = p; }
 
-    void init(RuntimeManager& rt) {                          // 建输入队列(MPMC 块数组)
+    void init(RuntimeManager& rt) {                          // 建输入队列(MPMC BoundedQueue)
         input_ = rt.createQueue<Msg>(profile_.queue);
         threads_ = profile_.thread.initThreads ? profile_.thread.initThreads : 1u;
     }
@@ -139,6 +139,11 @@ public:
         if (!input_) return -1;
         Msg copy = m;
         return input_->tryPush(std::move(copy)) ? 0 : -1;   // -1 表示满且策略拒绝入队(背压)
+    }
+
+    int post(Msg&& m) {                                      // 移动入队(生产者不再需要 m 时)
+        if (!input_) return -1;
+        return input_->tryPush(std::move(m)) ? 0 : -1;      // false: 未入队, 调用方仍持有资源
     }
 
     int start() {                                            // 起 threads_ 条线程(幂等)
@@ -185,11 +190,11 @@ public:
     void init(const ResourceProfileSet& ps) { profiles_ = ps; }   // 只记画像, 不起线程
     const ResourceProfileSet& profiles() const { return profiles_; }
 
-    // 缓冲侧：装配期唯一建队列的地方, 统一交出 BlockArrayQueue(mutex + 块数组, 可 MPMC)。
-    //   block/maxBlocks/drop 三项直接取自 UnitProfile.queue。
+    // 缓冲侧：装配期唯一建队列的地方, 统一交出 BoundedQueue(mutex + deque, 可 MPMC)。
+    //   capacity/drop 两项直接取自 UnitProfile.queue。
     template <class T>
     QueueHandle<T> createQueue(const QueueProfile& p) {
-        return std::make_shared<BlockArrayQueue<T>>(p.blockSize, p.maxBlocks, p.drop);
+        return std::make_shared<BoundedQueue<T>>(p.capacity, p.drop);
     }
 
 private:

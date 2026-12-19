@@ -42,15 +42,15 @@ InspectionOrchestrator::onCaptured(CapturedEvent&)
 
 ## 3. 队列背压与丢弃钩子
 
-- `BlockArrayQueue` 封顶时按 `DropPolicy`：
-  - `DISCARD_OLDEST`：覆盖最旧元素；
-  - `DISCARD_NEWEST`：`tryPush` 返回 false（生产者感知背压）；
-  - `BLOCK`：生产者阻塞等待。
-- 队列可设 `setDiscardHook(fn)`：凡是被丢弃/覆盖的消息在丢弃前调用钩子。
+- `BoundedQueue`（mutex + `std::deque`）按元素条数封顶，满时按 `DropPolicy`：
+  - `DISCARD_OLDEST`：淘汰队列里最旧的元素（先移出、解锁后再调用 discard hook），新元素入队并返回 true；
+  - `DISCARD_NEWEST`：`tryPush` 返回 false，新元素未入队、归调用方；
+  - `REJECT`：`tryPush` 返回 false，新元素未入队、归调用方（不是阻塞等待）。
+- 队列可设 `setDiscardHook(fn)`：只有 `DISCARD_OLDEST` 淘汰旧元素时调用钩子；`tryPush` 返回 false 时队列不对新元素调用钩子，避免与调用方的兜底释放重复回收。
 - 巡检链的钩子接线：
-  - `InspectionOrchestrator::init`：入队丢弃时，若消息是 `CapturedEvent` / `RecognizedEvent`，归还其 `frame`；
-  - `YyInferUnit::init`：入队丢弃时归还 `InferRequest::frame`。
-- 也就是说：**带帧的消息只要可能被队列丢弃，就必须有对应的归还钩子**，否则槽位泄漏直至池耗尽。
+  - `InspectionOrchestrator::init`：入队淘汰旧消息时，若消息是 `CapturedEvent` / `RecognizedEvent`，归还其 `frame`；
+  - `YyInferUnit::init`：入队淘汰旧请求时归还 `InferRequest::frame`。
+- 也就是说：**带帧的消息只要可能被队列淘汰，就必须有对应的归还钩子**，否则槽位泄漏直至池耗尽；被 `REJECT` / `DISCARD_NEWEST` 拒绝的帧由发送方在 `post()!=0` 分支自行归还。
 
 ## 4. 任务代数 `epoch` 与作废
 

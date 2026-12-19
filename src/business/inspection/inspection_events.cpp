@@ -74,7 +74,15 @@ void InspectionOrchestrator::onCaptured(CapturedEvent& ev) {
     ir.dy       = ev.dy;
     ir.frame    = fh;
     // 不带 points: 点表由编排者自己保管(ChannelRoute.presets), 请求只负责"哪张图、偏多少"。
-    inferUnit_->post(ir);
+    const int posted = inferUnit_ ? inferUnit_->post(std::move(ir)) : -1;
+    if (posted != 0) {
+        // 推理队列拒绝(容量/策略)或未接线: 本预置位整组跳过, 帧归还帧池, 避免路线永远不收口。
+        logx::warn("", "[preset %d] infer queue rejected -> %zu point(s) skipped", sn, nPts);
+        if (fh && framePool_) framePool_->release(fh);
+        st->skipped += nPts;
+        markDone(routeId);
+        return;
+    }
     phase_ = InspPhase::DETECTING;
 }
 

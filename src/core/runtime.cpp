@@ -4,7 +4,7 @@
 namespace iotbox {
 
 void WorkerUnitBase::init(RuntimeManager& rt) {
-    // 输入队列一律按块数组建: 一个单元可能有多个上游单元向它 post(cmd + 事件 + 停止信号)。
+    // 输入队列一律按画像建 BoundedQueue: 一个单元可能有多个上游单元向它 post(cmd + 事件 + 停止信号)。
     //   秒级速率下 mutex 竞争测不出来, 不为此再维护一套无锁实现。
     input_ = rt.createQueue<Task>(profile_.queue);
     threads_ = profile_.thread.initThreads ? profile_.thread.initThreads : 1u;

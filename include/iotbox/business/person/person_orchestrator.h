@@ -6,7 +6,7 @@
 //
 // 周期 tick 由入口产生（框架里没有周期定时器，巡检的 cmd 也是外部 post 的）：
 //   入口 while(!stop) { post(tick); sleep_until(next); }
-//   队列配 maxBlocks=1 + DISCARD_OLDEST —— 排队中的旧拍会被新拍覆盖（不补跑），
+//   队列配 capacity=1 + DISCARD_OLDEST —— 排队中的旧拍会被新拍覆盖（不补跑），
 //   等价于原来 workerLoop 的 "next < now 就 next = now"，不会补跑，且只跑最新一拍。
 //
 // 上报不再自己起 egress 线程：组好 cameraAlarm JSON 后交给 core 的 IReportEgress

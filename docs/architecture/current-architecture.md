@@ -10,7 +10,7 @@
 | L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | 协议端点、会话/鉴权、codec 归一、`MessageBus`、egress 邮箱与 HTTP 出口 | `PresentationLayer`、`YongYaoCodec`、`MessageBus`、`CurlCliImageUploader` |
 | L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告组装 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`InspectionJudge`、`PersonOrchestrator` |
 | L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`RockchipHal` |
-| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约 | `BlockArrayQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
+| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
 | 配置/视觉/模型 | `include/iotbox/config/`、`vision/`、`business/inspection/`、`business/person/` | 统一配置装载、图像编解码/清晰度/ECC/标注、RKNN 模型封装 | `AppConfig`、`ImageCodec`、`RknnInspector`、`PersonInspector` |
 
 分层边界：
@@ -23,7 +23,8 @@
 ## 2. 并发模型
 
 - 单元 = 一条有界输入队列 + 装配期定死的常驻线程 + 一个 `handleNow`；运行期不增删线程、不改拓扑。
-- 队列统一为 `BlockArrayQueue`（mutex + 块数组，可 MPMC），封顶时按 `DropPolicy` 处理：`DISCARD_OLDEST` / `DISCARD_NEWEST` / `BLOCK`。
+- 队列统一为 `BoundedQueue`（mutex + `std::deque`，可 MPMC），容量按元素条数封顶，满时按 `DropPolicy` 处理：`DISCARD_OLDEST` / `DISCARD_NEWEST` / `REJECT`。`tryPush` 返回 false 表示未入队、资源仍归调用方；只有 `DISCARD_OLDEST` 淘汰旧元素才在锁外调用 discard hook。
+- 巡检链默认画像：`orchestrator` / `stream`（采图）/ `detect`（推理）均为 `REJECT`，容量分别按消息在途量配置；实时状态类队列保留 `DISCARD_OLDEST`。
 - 基座有两种：
   - `WorkerUnitBase`：队列元素是通用 `Task`/`Message`，用于面向总线的单元（如 `PersonOrchestrator`、`DeviceControlService`）。
   - `TypedUnitBase<Msg>`：队列元素是强类型结构体，用于巡检内部链（`InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`），不经过 JSON 和话题字符串。
