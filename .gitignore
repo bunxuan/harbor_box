@@ -29,6 +29,9 @@ config/*.local.json
 config/*.secret.json
 config/secrets.json
 
+# 本地文档（README 仅保留本地，不入库）
+/README.md
+
 # IDE
 .vscode/
 .idea/
