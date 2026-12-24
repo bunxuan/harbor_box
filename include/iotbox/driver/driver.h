@@ -182,12 +182,13 @@ public:
     }
 
     // 增加一个拥有者(入队交给检测 / 交给后处理再读一次)。★线性化: CAS 仅在 epoch 仍匹配时把 refs+1;
-    // 若期间该槽被回收复用(CAS 失败→重读发现 epoch 变), 直接放弃, 绝不给"新帧"错误 +1。
+    //   若期间该槽被回收复用(CAS 失败→重读发现 epoch 变)或引用已归零(refs==0)，直接放弃，
+    //   防止给新帧误加引用，也防止零引用句柄"复活"。
     void retain(const FrameHandle& h) {
         if (h.index >= cap_) return;
         std::uint64_t cur = ctl_[h.index].ctl.load(std::memory_order_acquire);
         for (;;) {
-            if (EPOCH(cur) != h.epoch) return;             // 陈旧句柄: 已被复用/回收, 忽略
+            if (EPOCH(cur) != h.epoch || REFS(cur) == 0) return;   // 陈旧/已归零句柄: 忽略
             if (ctl_[h.index].ctl.compare_exchange_weak(
                     cur, makeCtl(h.epoch, REFS(cur) + 1u),
                     std::memory_order_relaxed, std::memory_order_relaxed))
@@ -218,10 +219,12 @@ public:
     // 兼容早期骨架命名: recycle == release
     void recycle(const FrameHandle& h) { release(h); }
 
-    // 取某槽可写/可读指针(生产端填帧、后处理读帧)。epoch 不符返回 nullptr, 挡住越权/陈旧访问。
+    // 取某槽可写/可读指针(生产端填帧、后处理读帧)。epoch 不符或引用已归零返回 nullptr。
+    //   注意: 这只挡陈旧句柄；调用方必须持有有效引用，完整生命周期仍由所有权规则/后续 RAII 保证。
     void* map(const FrameHandle& h) {
         if (h.index >= cap_) return nullptr;
-        if (EPOCH(ctl_[h.index].ctl.load(std::memory_order_acquire)) != h.epoch) return nullptr;
+        const std::uint64_t cur = ctl_[h.index].ctl.load(std::memory_order_acquire);
+        if (EPOCH(cur) != h.epoch || REFS(cur) == 0) return nullptr;
         return buf_[h.index].data();
     }
     const void* map(const FrameHandle& h) const {
@@ -230,20 +233,22 @@ public:
     std::size_t frameBytes() const { return frameBytes_; }
     std::uint32_t capacity() const { return cap_; }
 
-    // 生产者写：必须在把 FrameHandle 投进队列之前调用；epoch 不符说明句柄已陈旧。
+    // 生产者写：必须在把 FrameHandle 投进队列之前调用；epoch 不符或引用已归零说明句柄已陈旧。
     // 字段本身不再加锁：槽位 refs>0 期间没有第二个写者；消费者只读。
     bool setMeta(const FrameHandle& h, const FrameMeta& m) {
         if (h.index >= cap_ || h.epoch == 0) return false;
-        if (EPOCH(ctl_[h.index].ctl.load(std::memory_order_acquire)) != h.epoch) return false;
+        const std::uint64_t cur = ctl_[h.index].ctl.load(std::memory_order_acquire);
+        if (EPOCH(cur) != h.epoch || REFS(cur) == 0) return false;
         meta_[h.index] = m;
         std::atomic_thread_fence(std::memory_order_release);
         return true;
     }
 
-    // 消费者读：返回一份拷贝，避免槽位复用后指针悬空；epoch 不符返回 false。
+    // 消费者读：返回一份拷贝，避免槽位复用后指针悬空；epoch 不符或引用已归零返回 false。
     bool getMeta(const FrameHandle& h, FrameMeta& out) const {
         if (h.index >= cap_ || h.epoch == 0) return false;
-        if (EPOCH(ctl_[h.index].ctl.load(std::memory_order_acquire)) != h.epoch) return false;
+        const std::uint64_t cur = ctl_[h.index].ctl.load(std::memory_order_acquire);
+        if (EPOCH(cur) != h.epoch || REFS(cur) == 0) return false;
         out = meta_[h.index];
         return true;
     }

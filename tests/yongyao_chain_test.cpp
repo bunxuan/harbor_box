@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -286,6 +287,15 @@ int main() {
         check(raw->pool().refsOf(o1.frame) == 1, "T5.2 frame handle refs=1");
         raw->pool().release(o1.frame);
         check(raw->pool().refsOf(o1.frame) == 0, "T5.3 released, refcount zero, back to pool");
+        {
+            FrameMeta staleMeta;
+            raw->pool().retain(o1.frame);
+            check(raw->pool().refsOf(o1.frame) == 0 &&
+                  raw->pool().map(o1.frame) == nullptr &&
+                  !raw->pool().getMeta(o1.frame, staleMeta) &&
+                  !raw->pool().setMeta(o1.frame, staleMeta),
+                  "T5.3b zero-ref stale handle cannot retain/map/getMeta/setMeta");
+        }
         const auto o2 = cap.capturePreset(1, 3);
         check(o2.ok && o2.meta.attempts == 2 && o2.meta.clarity == 200.f,
               "T5.4 blurry retry: 2nd attempt ok");
@@ -752,6 +762,120 @@ int main() {
         for (int i = 0; i < kPerProducer; ++i) expect += i + (1000 + i);
         check(consumed.load() == kTotal && sum.load() == expect && q.watermark() == 0,
               "T10.8 MPMC: 2 producers x 500 through bounded queue, no loss/dup");
+    }
+
+    // ============ T11. 第一批低风险修复回归 ============
+    std::printf("-- T11 low-risk fixes regression --\n");
+    {
+        DeviceStatusCache cache;
+        DeviceStatus s;
+        s.state = DeviceState::ONLINE;
+        s.ts = 123;
+        s.metrics.v0 = 7;
+        cache.publish(s);
+        const DeviceStatus snap = cache.snapshot();
+        check(snap.state == DeviceState::ONLINE && snap.ts == 123 &&
+              snap.metrics.v0 == 7 && snap.version == 2,
+              "T11.1 DeviceStatusCache publish/snapshot consistent, version=2");
+        s.ts = 456;
+        cache.publish(s);
+        const DeviceStatus snap2 = cache.snapshot();
+        check(snap2.ts == 456 && snap2.version == 4,
+              "T11.2 DeviceStatusCache second publish version=4");
+    }
+    {
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        rt.init(prof.forPlatform(PlatformId::RK3568));
+        InspectionOrchestrator orch;
+        orch.configure(rt.profiles().orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c1; c1.type = 1; c1.presetSn = 2;
+        orch.setCalibration(1, 10, c1);
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 11, c2);
+
+        auto makeTask = [](const char* algo) {
+            Json cmd = Json::object();
+            cmd["message_id"] = Json("t11");
+            Json tasks = Json::array();
+            Json t = Json::object();
+            t["taskName"] = Json("t11-task");
+            t["cameraSipId"] = Json("sip");
+            t["cameraChannel"] = Json("ch1");
+            t["alarmUpload"] = Json("http://u");
+            Json algos = Json::array(); algos.push_back(Json(algo));
+            t["algos"] = algos;
+            Json ps = Json::array();
+            Json p = Json::object();
+            p["presetId"] = Json(2);
+            p["presetName"] = Json("p2");
+            ps.push_back(p);
+            t["presets"] = ps;
+            tasks.push_back(t);
+            cmd["tasks"] = tasks;
+            return makeJson(std::move(cmd));
+        };
+        auto send = [&orch](const JsonPtr& json) {
+            CommandMsg cm;
+            cm.topic = topics::kCmdInspection;
+            cm.json = json;
+            OrchMessage om(std::move(cm));
+            orch.handleNow(om);
+        };
+
+        send(makeTask("all"));
+        check(orch.phase() == InspPhase::DONE && orch.abortedCount() == 2,
+              "T11.3 algo=all expands both calibrated types (not snapshot) and closes with no capture unit");
+        const std::size_t abortedAfterAll = orch.abortedCount();
+        send(makeTask("snapshot"));
+        check(orch.phase() == InspPhase::DONE && orch.abortedCount() == abortedAfterAll + 1,
+              "T11.4 algo=snapshot still expands exactly one snapshot point");
+    }
+    {
+        // 单通道采图单元按实际本地通道号绑定：channel=2 时应投到 2，而不是被下标推成 1。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3568);
+        rt.init(ps);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch2", 2);
+        YyCalibration c; c.type = 2; c.presetSn = 3;
+        orch.setCalibration(2, 20, c);
+        YyCaptureUnit cap;
+        cap.configure(ps.stream);
+        cap.init(rt);
+        std::map<int, YyCaptureUnit*> byChannel;
+        byChannel[2] = &cap;
+        orch.attachInspectionUnits(byChannel, nullptr);
+
+        Json cmd = Json::object();
+        cmd["message_id"] = Json("t11-ch2");
+        Json tasks = Json::array();
+        Json t = Json::object();
+        t["taskName"] = Json("ch2-task");
+        t["cameraSipId"] = Json("sip");
+        t["cameraChannel"] = Json("ch2");
+        t["alarmUpload"] = Json("http://u");
+        Json algos = Json::array(); algos.push_back(Json("switchvalue"));
+        t["algos"] = algos;
+        Json psArr = Json::array();
+        Json p = Json::object(); p["presetId"] = Json(3); p["presetName"] = Json("p3");
+        psArr.push_back(p);
+        t["presets"] = psArr;
+        tasks.push_back(t);
+        cmd["tasks"] = tasks;
+        CommandMsg cm;
+        cm.topic = topics::kCmdInspection;
+        cm.json = makeJson(std::move(cmd));
+        OrchMessage om(std::move(cm));
+        orch.handleNow(om);
+        check(orch.phase() == InspPhase::MOVING && orch.abortedCount() == 0,
+              "T11.5 channel=2 capture unit is attached under local channel 2");
+        cap.stop();
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

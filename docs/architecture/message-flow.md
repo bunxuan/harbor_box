@@ -44,12 +44,12 @@ YongYaoCodec ──归一 JSON──► MessageBus
 1. **归一**：codec 产出 `tasks[]`；`algo` 映射到标定 type 位掩码（`Snapshot` = `kAlgoSnapshot = 1u<<30`），认不出的 algo 告警忽略。
 2. **解析校验**：`parseInspectionBatch` 要求 `tasks` 为数组；逐 task 校验 `cameraChannel` 非空、`algoMask != 0`、`presets` 里 `presetId > 0`；无效项跳过、不丢整批。
 3. **展开路线**：`buildRoute` 查 `channelMap_`（不在映射里则跳过整条 task），对每个预置位调 `pointsOfPreset`：
-   - `mask & kAlgoSnapshot`：只产出一个 `snapshotOnly=true, busId=0` 的点，不查标定；
+   - 仅当掩码是纯 `kAlgoSnapshot`：只产出一个 `snapshotOnly=true, busId=0` 的点，不查标定；`algo=all` 的掩码虽然也包含 bit30，但会先剥掉截图位，按普通算法集合展开；
    - 否则按标定表里该 `localChannel + presetSn` 且 type 命中掩码的点展开成业务点。
 4. **下发**：`beginBatch` 组装 `RunRequest{epoch, routeId, channel, presets}` 投给 `YyCaptureUnit`。
 5. **采图回流**：`CapturedEvent{routeId, channel, presetSn, ok, attempts, clarity, dx, dy, frame}` 投回编排者强类型队列。
 6. **`onCaptured`**：
-   - 首点 `snapshotOnly`：编码整帧 → `uploadSnapshotFrame(channel, presetSn, route.imageUpload)`（巡检线为 `snapshot_upload_url`）→ `emitSnapshotPoint`（`captureOnly=false` 时发 `alarm_type="Snapshot"` 报告）→ 归还帧 → `markDone`；
+   - 首点 `snapshotOnly`：编码整帧 → `uploadSnapshotFrame(channel, presetSn, route.imageUpload)`（巡检线为 `snapshot_upload_url`，返回是否 2xx 成功）→ `emitSnapshotPoint(..., uploaded)`（`captureOnly=true` 时按上传结果显示 uploaded 或 captured/upload failed）→ 归还帧 → `markDone`；
    - 其他：构造 `InferRequest{routeId, channel, presetSn, dx, dy, frame}` 投给 `YyInferUnit`（帧所有权随请求转移）。
 7. **`onRecognized`**：`RecognizedEvent` 带回帧与 `recs`；从本路线 `presets` 按 `presetSn` 取回 `points`，逐点查标定并 `judge()`，按双阈值分流后归还帧。
 

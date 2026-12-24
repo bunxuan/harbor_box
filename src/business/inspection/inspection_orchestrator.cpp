@@ -70,10 +70,14 @@ void InspectionOrchestrator::attachInspectionUnits(YyCaptureUnit* cap, YyInferUn
     attachInspectionUnits(one, inf);
 }
 void InspectionOrchestrator::attachInspectionUnits(const std::vector<YyCaptureUnit*>& caps, YyInferUnit* inf) {
-    std::lock_guard<std::recursive_mutex> g(mtx_);
-    captureUnits_.clear();
+    std::map<int, YyCaptureUnit*> byChannel;
     for (std::size_t i = 0; i < caps.size(); ++i)
-        captureUnits_[static_cast<int>(i) + 1] = caps[i];   // 约定: 第 i 个单元服务本地通道 i+1
+        byChannel[static_cast<int>(i) + 1] = caps[i];   // 兼容旧约定: 数组第 i 项服务本地通道 i+1
+    attachInspectionUnits(byChannel, inf);
+}
+void InspectionOrchestrator::attachInspectionUnits(const std::map<int, YyCaptureUnit*>& caps, YyInferUnit* inf) {
+    std::lock_guard<std::recursive_mutex> g(mtx_);
+    captureUnits_ = caps;
     inferUnit_ = inf;
     framePool_ = inf ? inf->pool() : nullptr;   // 陈旧帧释放用(与单元同一池)
 }

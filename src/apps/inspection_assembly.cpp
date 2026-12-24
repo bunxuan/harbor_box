@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -231,8 +232,8 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
         for (const auto& c : cfg.calibrations) maxLocal = std::max(maxLocal, c.localChannel);
         for (int ch = 1; ch <= maxLocal; ++ch) chans.push_back(ch);
     }
+    std::map<int, YyCaptureUnit*> capByChannel;
     for (const int ch : chans) {
-        (void)ch;
         auto c = std::make_unique<YyCaptureUnit>();
         c->configure(ps.stream);
         c->init(rt);
@@ -243,7 +244,7 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
                   nullptr
 #endif
         );
-        capPtrs.push_back(c.get());
+        capByChannel[ch] = c.get();
         caps.push_back(std::move(c));
     }
 
@@ -251,7 +252,7 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
     inf->configure(ps.detect);
     inf->init(rt);
     inf->attach(&cam->pool(), inspector, &orch);
-    orch.attachInspectionUnits(capPtrs, inf.get());
+    orch.attachInspectionUnits(capByChannel, inf.get());   // 按实际本地通道号绑定(单通道 2/3 不再是通道 1)
 
     // —— 9) 抓图上传（配了任一地址才建；全空 = 只出报告不传图） ——
     //    一个执行器两个出口：任务没带 upload_url 时按接口形态回落下面两个默认地址。

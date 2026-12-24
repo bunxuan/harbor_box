@@ -1,4 +1,4 @@
-// runtime.h — 统一运行时：无锁状态快照 + 单线程 actor 基座 + 有界队列工厂
+// runtime.h — 统一运行时：设备状态快照 + 单线程 actor 基座 + 有界队列工厂
 //
 // 并发模型（本框架的唯一规则）：
 //   "单元 = 常驻线程上的顺序处理者；单元之间只经有界队列传数据，绝不共享可变状态。"
@@ -25,8 +25,9 @@
 namespace iotbox {
 
 // ————————————————————————————————————————————————
-//  无锁快照：状态是"最新值"不是"消息"——不进队列、不加读锁，用 seqlock。
-//  适用：设备状态/指标这类"只要最新、允许极小概率读到旧值"的多读单写场景。
+//  设备状态快照：状态是"最新值"不是"消息"——用 mutex 保护一份拷贝。
+//  适用：设备状态/指标这类更新频率远低于 HTTP/采集耗时、允许读到旧值但不允许数据竞争的多读少写场景。
+//  旧 seqlock 里非原子 data_ 的并发读写是形式 UB；设备数量/更新频率下 mutex 开销可忽略。
 // ————————————————————————————————————————————————
 struct MetricsSnapshot { std::int64_t v0 = 0, v1 = 0, v2 = 0; };   // 三个泛化指标槽(温度/转速/电流...)
 struct DeviceStatus {
@@ -36,41 +37,23 @@ struct DeviceStatus {
     MetricsSnapshot metrics;                           // 附带指标
 };
 
-// seqlock：单写者发布、任意读者取一致快照，读者永不阻塞写者，写者从不等读者。
-//   ★ aarch64 弱内存序(G-2)：写侧靠"奇数标记 -> release 栅栏 -> 数据 -> release 偶数"三点定序,
-//     读侧靠"acquire 读 seq -> 拷数据 -> acquire 栅栏 -> 再读 seq 比对"发现撕裂重试。
-//     说明：非原子的 data_ 并发读写在纯 C++ 模型下仍是"良性 data race(seqlock 通例)";
-//     撕裂读必被 seq 复核丢弃。生产若字段能压进单个 64 位, 建议改为一个 std::atomic<uint64_t> 打包快照,
-//     或把 payload 各量以 relaxed atomic 存取, 彻底消除形式竞态。
 class DeviceStatusCache final {
 public:
-    // 单写者(该设备轮询线程)发布。seq 为奇=正在写、偶=可安全读。
+    // publish 与 snapshot 都在同一把锁下，读到的始终是一致快照。
     void publish(const DeviceStatus& s) {
-        const std::uint32_t v = seq_.load(std::memory_order_relaxed);
-        seq_.store(v + 1, std::memory_order_relaxed);                 // 进入写：置奇数
-        std::atomic_thread_fence(std::memory_order_release);          // 奇数标记先于数据改动全局可见
+        std::lock_guard<std::mutex> g(mtx_);
+        version_ += 2u;                                 // 保持旧的版本步长语义(2,4,6...)
         data_ = s;
-        data_.version = v + 2;
-        seq_.store(v + 2, std::memory_order_release);                 // 退出写：置偶数(release 保证上面的数据先于偶数可见)
+        data_.version = version_;
     }
-    // 多读者：拷贝快照前后各读一次 seq，两次相等才认为无撕裂；写中(奇数)重试, 且重试有界防活锁。
     DeviceStatus snapshot() const {
-        DeviceStatus d;
-        for (int guard = 0; guard < MAX_RETRY; ++guard) {
-            const std::uint32_t s1 = seq_.load(std::memory_order_acquire);
-            if (s1 & 1u) { std::this_thread::yield(); continue; }      // 写进行中 -> 让位重试
-            d = data_;                                                 // 取一份数据(可能被写者打断, 靠下步校验)
-            std::atomic_thread_fence(std::memory_order_acquire);       // 数据拷贝必须先于第二次 seq 读
-            const std::uint32_t s2 = seq_.load(std::memory_order_relaxed);
-            if (s1 == s2) return d;                                    // 两次 seq 相同 => 期间无写 => 快照一致
-        }
-        // 极端高频写者下超过重试上限: 返回最后一份 best-effort 拷贝(状态类数据容忍一次旧值)。
-        return d;
+        std::lock_guard<std::mutex> g(mtx_);
+        return data_;
     }
 private:
-    static constexpr int MAX_RETRY = 64;                               // 有界重试上限(防读者活锁)
-    DeviceStatus data_;                                  // 被保护的数据(非原子, 靠 seq 协议保证一致读)
-    std::atomic<std::uint32_t> seq_{0};                  // 序列号
+    mutable std::mutex mtx_;
+    std::uint32_t version_ = 0;
+    DeviceStatus data_;
 };
 
 class RuntimeManager;   // 前置声明: 单元 init 时向资源工厂要队列

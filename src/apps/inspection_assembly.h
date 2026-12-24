@@ -66,7 +66,6 @@ public:
     IInspector*                    inspector = nullptr;
     // 采图/推理单元
     std::vector<std::unique_ptr<YyCaptureUnit>> caps;
-    std::vector<YyCaptureUnit*>                 capPtrs;
     std::unique_ptr<YyInferUnit>                inf;
     // 时序与图像
     HikConfig hik;

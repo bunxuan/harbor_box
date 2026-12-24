@@ -10,7 +10,7 @@
 - 不变量：**「校验 epoch」与「增减 refs」必须是同一个 CAS**——防止在 retain 间隙槽位被回收复用后给新帧误加引用；`release` 同理只在 epoch 匹配时减引用。
 - 分配：空闲位图 CAS 占位 → `ctl = [epoch+1 | refs=1]`（生产者拥有第一个引用；epoch+1 让所有旧句柄立即失效）。
 - 回收：`release` 减到 0 时清位图位并释放槽位；`recycle()` 等价于 `release()`。
-- 访问：`map()` / `getMeta()` / `setMeta()` 都会校验 epoch，不符返回空/失败，挡住陈旧句柄访问。
+- 访问：`map()` / `getMeta()` / `setMeta()` 都会校验 epoch 且要求 `refs > 0`，不符返回空/失败；`retain()` 同样拒绝 `refs == 0` 的已归零句柄，防止零引用句柄“复活”。该检查只挡陈旧句柄，完整并发所有权仍依赖调用方持有有效引用。
 
 ## 2. 一帧的典型生命周期
 
@@ -62,11 +62,12 @@ InspectionOrchestrator::onCaptured(CapturedEvent&)
 ## 5. 编排者状态的收口
 
 - 每条路线一个 `RouteContext{route, judged, skipped, done}`；业务点成功/失败各加一，`snapshotOnly` 路径也计入 `judged`。
-- `markDone(routeId)` 在该路线 `judged + skipped >= pointTotal` 时置 `done`；所有路线 `done` 后 `running_=false`、`phase_=DONE`。
+- `markDone(routeId)` 在该路线 `judged + skipped >= pointTotal` 时置 `done`；所有路线 `done` 后 `running_=false`、`phase_=DONE`。所有路线都缺采图单元时，`dispatchRoute()` 也会把缺失点数计入 `skipped` 后调用 `markDone()` 收口。
+- 主线程轮询的 `phase()` / `reportCount()` / `processedCount()` / `abortedCount()` 与编排线程写入共用 `mtx_`，不再无锁读普通成员。
 - 迟到/未知 `routeId` 的事件（已换批/已停止）在 `onRecognized` 入口直接归还帧并丢弃，不产生报告。
 - 关键约束：`onCaptured` / `onRecognized` 的每条早退路径（无路线、缺标定、缺 preset 组）都必须先 `release` 帧。
 
 ## 6. 设备状态缓存（现状说明）
 
-- `DeviceStatusCache`（seqlock 无锁快照）目前在设备 `open()/close()` 时写入一次；`heartbeat()` 仅由 `DeviceManager::startAll()/startHeartbeat()` 启动的线程调用，而当前应用装配未调用这两个入口。
+- `DeviceStatusCache` 用 `mutex` 保护一份 `DeviceStatus` 拷贝，`publish()/snapshot()` 都取同一把锁（版本号仍按 2 步长递增）。目前在设备 `open()/close()` 时写入一次；`heartbeat()` 仅由 `DeviceManager::startAll()/startHeartbeat()` 启动的线程调用，而当前应用装配未调用这两个入口。
 - 唯一读者 `DeviceControlService::readSensor()` 目前无调用者。因此它当前不参与业务链路；保留与否待后续决定。

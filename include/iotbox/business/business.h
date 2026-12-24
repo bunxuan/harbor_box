@@ -99,6 +99,8 @@ public:
     // 单通道用法(演示/测试) + 多通道用法(每通道一个采图单元，各自独占线程)都支持。
     void attachInspectionUnits(YyCaptureUnit* cap, YyInferUnit* inf);
     void attachInspectionUnits(const std::vector<YyCaptureUnit*>& caps, YyInferUnit* inf);
+    // 显式按本地通道号绑定采图单元；单通道 --channel 2/3 时不能再靠数组下标猜通道。
+    void attachInspectionUnits(const std::map<int, YyCaptureUnit*>& caps, YyInferUnit* inf);
     void setCalibration(int channel, int busId, const YyCalibration& cal);
     void setStandardRoot(const std::string& root) { standardRoot_ = root; }
     void setChannelMap(const std::string& businessChannel, int localChannel);  // camera.json 映射
@@ -118,11 +120,12 @@ public:
         confidenceHigh_ = high;
     }
     void requestStop();                                   // cmd/inspection-stop 直通置位(低延迟)
-    std::size_t reportCount()    const { return reportCount_; }
-    std::size_t processedCount() const { return processedCount_; }
-    std::size_t abortedCount()   const { return abortedCount_; }
+    // 主线程/外部会轮询状态；与编排线程写入共用 mtx_，避免 C++ 数据竞争。
+    std::size_t reportCount()    const { std::lock_guard<std::recursive_mutex> g(mtx_); return reportCount_; }
+    std::size_t processedCount() const { std::lock_guard<std::recursive_mutex> g(mtx_); return processedCount_; }
+    std::size_t abortedCount()   const { std::lock_guard<std::recursive_mutex> g(mtx_); return abortedCount_; }
 
-    InspPhase phase() const { return phase_; }
+    InspPhase phase() const { std::lock_guard<std::recursive_mutex> g(mtx_); return phase_; }
 private:
     struct ChannelRoute;                                   // 前向声明(方法签名先引用)
 
@@ -161,12 +164,12 @@ private:
     // 截图点(InspectionPoint::snapshotOnly)的上报收口: 不判定、不出框, 只挂整帧原图。
     //   plainB64 由调用方编一次后共用(同一预置位多个点不重复编码)。
     void emitSnapshotPoint(RouteContext& st, int sn, const InspectionPoint& pt,
-                           const std::string& plainB64);
+                           const std::string& plainB64, bool uploaded);
 
     // 把一个预置位的整帧 JPEG 传到检测服务(inspection/upload, Snapshot 专用); 无 uploader 时是空操作。
-    // 失败只记日志: 传图不参与判定, 也不该让巡检结果变成失败。
+    // 返回是否真正 2xx 上传成功：传图不参与判定，只用于日志准确表达结果。
     // url: 出口地址(任务级优先, 已由调用方回落成 config 默认); 空 = 不发。
-    void uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
+    bool uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
                              const std::string& url);
 
     // 静默检测结果上传(silent/upload): 判定置信度落在 [low, ...) 的结果传给我们自己的检测服务,
@@ -194,7 +197,7 @@ private:
     std::string                batchId_;    // 当前任务号
     std::uint32_t              epoch_ = 0;  // 任务代数: 采图单元据此丢弃队列里的旧 Route
     bool                       running_ = false;
-    std::recursive_mutex       mtx_;        // 停止(总线线程)与事件(编排线程)互斥
+    mutable std::recursive_mutex mtx_;      // 停止(总线线程)与事件(编排线程)互斥；状态读取也加锁
 
     // —— 判定与观测 ——
     std::map<int, YyCaptureUnit*> captureUnits_;   // 本地通道 -> 采图单元

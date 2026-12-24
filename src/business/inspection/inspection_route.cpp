@@ -150,14 +150,19 @@ std::vector<InspectionPoint> InspectionOrchestrator::pointsOfPreset(
         const std::unordered_map<std::string, YyCalibration>& cals) {
     std::vector<InspectionPoint> pts;
 
-    // 平台下发 Snapshot 时不会混别的 algo：直接出一个截图点，不查标定表、不推理。
-    if (mask & InspectionJudge::kAlgoSnapshot) {
-        InspectionPoint pt;
-        pt.busId = 0;                    // 无业务点，报告里 preset_bus_id = 0
-        pt.name  = presetName;
-        pt.snapshotOnly = true;
-        pts.push_back(std::move(pt));
-        return pts;
+    // 平台下发 Snapshot 时不会混别的 algo；但 kAlgoAll 的掩码也包含 bit30，
+    //   所以只有"纯 snapshot"才走截图点，组合掩码先剥掉截图位，避免 all 误退化成只截图。
+    unsigned bizMask = mask;
+    if (bizMask & InspectionJudge::kAlgoSnapshot) {
+        if ((bizMask & ~InspectionJudge::kAlgoSnapshot) == 0u) {
+            InspectionPoint pt;
+            pt.busId = 0;                    // 无业务点，报告里 preset_bus_id = 0
+            pt.name  = presetName;
+            pt.snapshotOnly = true;
+            pts.push_back(std::move(pt));
+            return pts;
+        }
+        bizMask &= ~InspectionJudge::kAlgoSnapshot;
     }
 
     for (const auto& kv : cals) {
@@ -165,7 +170,7 @@ std::vector<InspectionPoint> InspectionOrchestrator::pointsOfPreset(
         if (c.localChannel != localChannel || c.type <= 0) continue;
         const int csn = (c.presetSn > 0) ? c.presetSn : c.busId;
         if (csn != sn) continue;
-        if (!(mask & (1u << c.type))) continue;          // algo 之外的点不判(省一次无效上报)
+        if (!(bizMask & (1u << c.type))) continue;       // algo 之外的点不判(省一次无效上报)
         InspectionPoint pt;
         pt.busId = c.busId;
         pt.name  = presetName;
@@ -356,14 +361,18 @@ bool InspectionOrchestrator::dispatchRoute(ChannelRoute& r) {
     auto it = captureUnits_.find(r.localChannel);
     YyCaptureUnit* cap = (it != captureUnits_.end()) ? it->second : nullptr;
     if (!cap) {
-        // 没有该通道的采图单元: 整条路线计失败, 不静默卡死
+        // 没有该通道的采图单元: 整条路线计失败并走统一收口，不静默卡死
         RouteContext* st = nullptr;
         for (auto& s : routes_) if (&s.route == &r) { st = &s; break; }
-        if (st) { st->skipped = st->route.pointTotal; st->done = true; }
-        abortedCount_ += r.pointTotal;
+        const std::size_t used = st ? (st->judged + st->skipped) : 0;
+        const std::size_t left = (st && st->route.pointTotal > used)
+            ? (st->route.pointTotal - used) : (st ? 0 : r.pointTotal);
+        if (st) st->skipped += left;
+        abortedCount_ += left;
         logx::warn("orchestrator", "route %s: no capture unit for channel %d, "
                    "%zu point(s) counted aborted (no failure report sent)",
-                   r.taskId.c_str(), r.localChannel, r.pointTotal);
+                   r.taskId.c_str(), r.localChannel, left);
+        if (st) markDone(r.taskId);
         return false;
     }
     RunRequest req;

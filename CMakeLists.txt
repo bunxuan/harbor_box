@@ -10,6 +10,7 @@ project(iotbox_arch LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+enable_testing()
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -76,6 +77,7 @@ target_link_libraries(iotbox_config_dump PRIVATE iotbox)
 # 永耀链独立测试(断言式, 协议/判定/采图/执行单元/全链路)
 add_executable(yongyao_test tests/yongyao_chain_test.cpp)
 target_link_libraries(yongyao_test PRIVATE iotbox)
+add_test(NAME yongyao_chain COMMAND yongyao_test)
 
 # —— 可选: RK3588 真机回放（OpenCV + librknnrt）——
 # 只在 Linux/板端构建；Windows/无 RKNN 环境仍保留原 targets。

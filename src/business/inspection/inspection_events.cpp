@@ -58,8 +58,9 @@ void InspectionOrchestrator::onCaptured(CapturedEvent& ev) {
         if (imageEncoder_ && fh && framePool_)
             imageEncoder_->encode(fh, *framePool_, false, 0.f, 0.f, 0.f, 0.f,
                                   std::string(), plainB64);
-        uploadSnapshotFrame(fh, st->route.localChannel, sn, st->route.imageUpload);   // 一张图 = 一次上传
-        for (const auto& pt : grp->points) emitSnapshotPoint(*st, sn, pt, plainB64);
+        const bool uploaded = uploadSnapshotFrame(fh, st->route.localChannel, sn,
+                                                  st->route.imageUpload);   // 一张图 = 一次上传
+        for (const auto& pt : grp->points) emitSnapshotPoint(*st, sn, pt, plainB64, uploaded);
         if (fh && framePool_) framePool_->release(fh);
         markDone(routeId);
         return;
@@ -237,21 +238,22 @@ bool prepareFrameUpload(FrameBlockPool* pool, const FrameHandle& fh, int channel
 
 // 上传整帧 JPEG 到巡检图片归档(inspection/upload)：图片走 multipart 的 image 字段。
 //   失败只记日志：传图是旁路，不该把一次成功的巡检变成失败。
-void InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
+bool InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
                                                  const std::string& url) {
-    if (!uploader_ || url.empty()) return;               // 没有出口就不发
+    if (!uploader_ || url.empty()) return false;         // 没有出口就不发
     ImageUploadRequest req;
-    if (!prepareFrameUpload(framePool_, fh, channel, presetSn, req)) return;
+    if (!prepareFrameUpload(framePool_, fh, channel, presetSn, req)) return false;
     req.url  = url;
     req.kind = ImageUploadKind::INSPECTION;
     const int code = uploader_->upload(req);
     if (code >= 200 && code < 300) {
         logx::info("", "[preset %d] snapshot uploaded (ch=%d, %zu bytes) http=%d",
                    presetSn, channel, req.len, code);
-    } else {
-        logx::warn("", "[preset %d] snapshot upload FAILED http=%d (ch=%d, %zu bytes)",
-                   presetSn, code, channel, req.len);
+        return true;
     }
+    logx::warn("", "[preset %d] snapshot upload FAILED http=%d (ch=%d, %zu bytes)",
+               presetSn, code, channel, req.len);
+    return false;
 }
 
 // 静默检测结果上传(silent/upload)：置信度 >= 低阈值的检出结果传给我们自己的检测服务。
@@ -280,7 +282,7 @@ void InspectionOrchestrator::uploadSilentResult(const FrameHandle& fh, int chann
 //   报告字段与普通点同形，alarm_type 用 "Snapshot" 让平台能区分"这是图、不是结论"。
 void InspectionOrchestrator::emitSnapshotPoint(RouteContext& st, int sn,
                                                const InspectionPoint& pt,
-                                               const std::string& plainB64) {
+                                               const std::string& plainB64, bool uploaded) {
     YyJudgeResult r;
     r.matched    = true;      // 抓图失败在 onCaptured 已按 skipped 计, 走到这里就是拍到了
     r.alarmType  = "Snapshot";
@@ -293,8 +295,13 @@ void InspectionOrchestrator::emitSnapshotPoint(RouteContext& st, int sn,
     // 采集线(/snapshot_task_config)只传图, 不发判定报告：
     //   这条线本来就没有结论可报, 硬发一条 alarm_type=Snapshot 只会让平台当成未知类型。
     if (st.route.captureOnly) {
-        logx::info("", "[preset %d] snapshot -> uploaded (%zu/%zu)",
-                   sn, st.judged, st.route.pointTotal);
+        if (uploaded) {
+            logx::info("", "[preset %d] snapshot -> uploaded (%zu/%zu)",
+                       sn, st.judged, st.route.pointTotal);
+        } else {
+            logx::warn("", "[preset %d] snapshot -> captured, upload skipped/failed (%zu/%zu)",
+                       sn, st.judged, st.route.pointTotal);
+        }
         return;
     }
 
