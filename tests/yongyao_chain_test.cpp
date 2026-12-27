@@ -14,6 +14,7 @@
 #include "iotbox/core/json.h"
 #include "iotbox/core/topics.h"
 #include "iotbox/business/business.h"
+#include "iotbox/presentation/presentation.h"
 #include "iotbox/presentation/yongyao_codec.h"
 
 using namespace iotbox;
@@ -342,7 +343,6 @@ int main() {
         PresentationLayer layer;
         JsonPtr cfgNoop;
         layer.init(cfgNoop, &bus, &auth);
-        layer.codecs().add(std::make_shared<YongYaoCodec>());
         auth.allowConnection(1);                 // 平台链路连接级信任(永耀下发不带 token)
         RecordingHttpClient http;
         layer.setHttpClient(&http);
@@ -403,7 +403,7 @@ int main() {
 
         // 第一轮: 完整巡检 5 预置位
         ByteBuffer cmdRaw = toBytes(makeCommand("t6-run", 0, 2, 6));
-        layer.injectInbound(ProtocolId::MQTT, 1, cmdRaw);
+        layer.injectInbound(1, cmdRaw);
         std::this_thread::sleep_for(800ms);
         const std::size_t round1 = orch.reportCount();
         check(orch.processedCount() == 4 && round1 == 4,
@@ -411,13 +411,13 @@ int main() {
 
         // 第二轮: 中途停止
         cmdRaw = toBytes(makeCommand("t6-stop", 0, 2, 6));
-        layer.injectInbound(ProtocolId::MQTT, 1, cmdRaw);
+        layer.injectInbound(1, cmdRaw);
         std::this_thread::sleep_for(60ms);
         {
             Json stop = Json::object();
             stop["event"] = Json("/polling_task_stop");
             stop["message_id"] = Json("stop");
-            layer.injectInbound(ProtocolId::MQTT, 1, toBytes(stop.dump()));
+            layer.injectInbound(1, toBytes(stop.dump()));
         }
         std::this_thread::sleep_for(500ms);
         check(orch.abortedCount() >= 1, "T6.2 stop command aborted remaining presets");
@@ -474,15 +474,28 @@ int main() {
         PresentationLayer layer;
         JsonPtr cfgNoop;
         layer.init(cfgNoop, &bus, &auth);
-        layer.codecs().add(std::make_shared<YongYaoCodec>());
         auth.allowConnection(7);
         std::size_t inbound = 0;
         bus.subscribe(topics::kCmdInspectionStop, [&](const Message&) { ++inbound; });
         const ByteBuffer stop = toBytes("{\"event\":\"/polling_task_stop\"}");
-        layer.injectInbound(ProtocolId::MQTT, 8, stop);
+        layer.injectInbound(8, stop);
         check(inbound == 0, "T7.7 unauthorized connection dropped before bus");
-        layer.injectInbound(ProtocolId::MQTT, 7, stop);
+        layer.injectInbound(7, stop);
         check(inbound == 1, "T7.8 trusted connection published to bus");
+
+        // 7.9 主题前缀信任: 独立于连接白名单放行平台消息
+        layer.trustInbound("/mengbian/intelligent/");
+        layer.injectInbound(99, "/mengbian/intelligent/0574", stop, false);
+        check(inbound == 2, "T7.9 trusted topic prefix bypasses connection whitelist");
+
+        // 7.10 无 egressUrl 不再回落到空 MQTT send, 明确返回失败
+        RecordingHttpClient http;
+        layer.setHttpClient(&http);
+        Message noUrl;
+        noUrl.payload.topic = topics::kEvtInspectionReport;
+        noUrl.payload.json = Json::parse("{}");
+        check(layer.report(noUrl) < 0 && http.postCount() == 0,
+              "T7.10 report without egressUrl returns explicit failure (no silent MQTT fallback)");
     }
 
     // ============ T8. 静默检测双阈值分流 ============
@@ -493,7 +506,6 @@ int main() {
         PresentationLayer layer;
         JsonPtr cfgNoop;
         layer.init(cfgNoop, &bus, &auth);
-        layer.codecs().add(std::make_shared<YongYaoCodec>());
         auth.allowConnection(1);
         RecordingHttpClient http;
         layer.setHttpClient(&http);
@@ -556,7 +568,7 @@ int main() {
         layer.start();
 
         ByteBuffer cmdRaw = toBytes(makeCommand("t8-run", 0, 2, 6));
-        layer.injectInbound(ProtocolId::MQTT, 1, cmdRaw);
+        layer.injectInbound(1, cmdRaw);
         std::this_thread::sleep_for(800ms);
 
         check(orch.processedCount() == 4, "T8.1 all 4 business points judged");
@@ -579,7 +591,7 @@ int main() {
         const std::string snapCmd =
             "{\"event\":\"/snapshot_task_config\",\"message_id\":\"t8-snap\","
             "\"task_config\":[{\"task_name\":77,\"upload_url\":\"http://snap.test/upload\"}]}";
-        layer.injectInbound(ProtocolId::MQTT, 1, toBytes(snapCmd));
+        layer.injectInbound(1, toBytes(snapCmd));
         std::this_thread::sleep_for(800ms);
         int insUp = 0;
         bool got2 = false, got3 = false, got5 = false, got6 = false, urlOk = true, bytesOk = true;

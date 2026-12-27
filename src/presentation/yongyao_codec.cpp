@@ -227,7 +227,7 @@ Json YongYaoCodec::normalizeSnapshotTasks(Json& taskConfig) {
 }
 
 bool YongYaoCodec::encode(const Message& m, ByteBuffer& out) {
-    // —— 兜底: 非巡检报告的上行走通用 JSON 形态(与 JsonLineCodec 一致) ——
+    // —— 兜底: 非巡检报告的上行走通用 JSON 形态 ——
     if (m.payload.topic != TOPIC_EVT_REPORT || !m.payload.json) {
         Json o = Json::object();
         o["topic"] = Json(m.payload.topic);

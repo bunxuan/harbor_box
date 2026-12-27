@@ -1,12 +1,11 @@
-// presentation.cpp — L1 表示层实现：codec 攒包解析 / 端点管理 / 会话清理 / 鉴权 / 混合分派总线 / 门面
+// presentation.cpp — L1 表示层实现：MQTT 入站 / 连接与主题鉴权 / MessageBus / HTTP 上报门面
 #include "iotbox/presentation/presentation.h"
+#include "iotbox/presentation/yongyao_codec.h"
 #include "iotbox/core/logx.h"
 
-#include <algorithm>
-#include <cctype>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #if defined(IOTBOX_WITH_MQTT)
 #include <mosquitto.h>
@@ -15,48 +14,8 @@
 namespace iotbox {
 
 // ==================================================================
-//  JsonLineCodec — 行分帧: feed 攒粘包/补半包, decode 逐条取整帧
-// ==================================================================
-int JsonLineCodec::feed(const ByteBuffer& chunk) {
-    // 把任意切分的原始字节追加进内部缓冲; 一次 feed 可能带来 0~多条完整帧。
-    // 生产 MQTT/HTTP 的 codec 里, 这里是"按协议头长度字段切帧", 语义相同。
-    buf_.append(reinterpret_cast<const char*>(chunk.data.data()), chunk.data.size());
-    return static_cast<int>(chunk.data.size());   // 全部字节已吞入缓冲
-}
-bool JsonLineCodec::decode(Message& out) {
-    const std::size_t nl = buf_.find('\n');        // 一条消息 = 一行
-    if (nl == std::string::npos) return false;     // 尚无完整帧(半包), 等下一次 feed
-    std::string line = buf_.substr(0, nl);         // 取到换行前
-    buf_.erase(0, nl + 1);                         // 消费掉这一行
-    // 去掉首尾空白
-    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.erase(line.begin());
-    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))  line.pop_back();
-    if (line.empty()) return decode(out);          // 空行: 递归取下一条
-
-    JsonPtr j = Json::parse(line);
-    if (!j) return false;                          // 非法 JSON: 丢该帧(生产应计数告警)
-    out = Message{};
-    out.type = MsgType::COMMAND;
-    out.origin = proto_;
-    out.payload.topic = (*j)["topic"].asString("cmd/unknown");
-    out.payload.json  = j;
-    // 约定 topic 以 "evt/" 开头的入站视作事件上报回执
-    if (out.payload.topic.rfind("evt/", 0) == 0) out.type = MsgType::EVENT;
-    return true;
-}
-bool JsonLineCodec::encode(const Message& m, ByteBuffer& out) {
-    Json obj = Json::object();
-    obj["topic"] = Json(m.payload.topic);          // 归一主题
-    if (m.payload.json) obj["body"] = *m.payload.json;   // 结构化载荷内联
-    obj["ts"] = Json(static_cast<std::int64_t>(m.timestamp));
-    const std::string s = obj.dump() + "\n";       // 行分帧出口
-    out.data.assign(s.begin(), s.end());
-    return true;
-}
-
-// ==================================================================
-//  MqttEndpoint — 真实客户端(libmosquitto)
-//    库线程收包 -> on_message -> deliver() -> 本层 injectInbound 流水线
+//  MqttEndpoint — 真实客户端(libmosquitto)，L1 唯一网络入站
+//    库线程收包 -> on_message -> deliver() -> PresentationLayer::injectInbound
 //    首次连不上不算启动失败: loop_start 会在后台按 1s..30s 退避重连, on_connect 里重订阅。
 // ==================================================================
 namespace {
@@ -70,7 +29,6 @@ struct MqttEndpoint::Impl {
     int qos  = 1;
     std::vector<std::string> subs;
     std::atomic<bool> connected{false};
-    std::atomic<std::size_t> sent{0};
     std::atomic<std::size_t> retainedDropped{0};
     std::atomic<std::size_t> topicDropped{0};
     std::atomic<std::size_t> received{0};
@@ -237,11 +195,6 @@ void MqttEndpoint::close() {
     impl_->connected.store(false);
 }
 
-int MqttEndpoint::send(ConnId, const ByteBuffer&) {
-    impl_->sent.fetch_add(1);        // 平台不上行走 MQTT; 仅保留观测计数
-    return 0;
-}
-
 bool MqttEndpoint::enabled() const {
 #if defined(IOTBOX_WITH_MQTT)
     return !impl_->host.empty();
@@ -250,67 +203,16 @@ bool MqttEndpoint::enabled() const {
 #endif
 }
 bool MqttEndpoint::connected()       const { return impl_->connected.load(); }
-std::size_t MqttEndpoint::sentCount()       const { return impl_->sent.load(); }
 std::size_t MqttEndpoint::retainedDropped() const { return impl_->retainedDropped.load(); }
 std::size_t MqttEndpoint::topicDropped()    const { return impl_->topicDropped.load(); }
 std::size_t MqttEndpoint::receivedCount()   const { return impl_->received.load(); }
 
 // ==================================================================
-//  EndpointManager
+//  MessageBus — mutex 保护订阅表，publish 锁内拷贝 handler 列表后出锁调用
 // ==================================================================
-void EndpointManager::startAll() {
-    for (auto& e : list_) {
-        // 生产: e->listen(addr) 或 e->connect(addr); demo 视为已就绪
-        if (!e->listen("")) e->connect("");
-    }
-}
-void EndpointManager::stopAll() { for (auto& e : list_) e->close(); }
-IEndpoint* EndpointManager::byProtocol(ProtocolId p) {
-    for (auto& e : list_) if (e->protocol() == p) return e.get();
-    return nullptr;
-}
-
-// ==================================================================
-//  SessionManager — 清理超时未心跳的会话
-// ==================================================================
-void SessionManager::sweepExpired(std::int64_t now, std::int64_t ttlMs) {
-    std::lock_guard<std::mutex> g(mtx_);
-    for (auto it = sessions_.begin(); it != sessions_.end();) {
-        if (now - it->second.lastHeartbeat > ttlMs) it = sessions_.erase(it);  // 过期 -> 删
-        else ++it;
-    }
-}
-
-// ==================================================================
-//  AuthService — 设备白名单 + 极简 jwt(演示)
-// ==================================================================
-bool AuthService::checkDeviceToken(const Message& m) {
-    // 约定: 设备消息 source 携带 DeviceId, 命中白名单即通过(生产加时间戳签名/HMAC 防重放)
-    return std::find(deviceWhitelist_.begin(), deviceWhitelist_.end(), m.source) != deviceWhitelist_.end();
-}
-bool AuthService::checkJwt(const std::string& token, Permission& outRole) {
-    // 演示格式: "role:admin" / "role:operator" ...  生产换真实 JWT 验签
-    if (token.rfind("role:", 0) != 0) return false;
-    const std::string r = token.substr(5);
-    if (r == "admin")         outRole = Permission::ADMIN;
-    else if (r == "operator") outRole = Permission::OPERATOR;
-    else if (r == "control")  outRole = Permission::CONTROL;
-    else if (r == "read")     outRole = Permission::READ;
-    else return false;
-    return true;
-}
-
-// ==================================================================
-//  MessageBus — 单一投递路径(全部回调) + COW 无锁读 + 每线程重入上限
-// ==================================================================
-// 写订阅: COW——复制旧表 + 追加新项, 原子换指针; 读者永远持一份不可变快照, 无锁遍历。
 void MessageBus::subscribe(const std::string& topic, Handler h) {
-    std::lock_guard<std::mutex> g(mapMtx_);
-    auto old = table_[topic];
-    auto nv  = std::make_shared<std::vector<Handler>>();
-    if (old) *nv = *old;                     // 拷旧订阅
-    nv->push_back(std::move(h));
-    table_[topic] = nv;
+    std::lock_guard<std::mutex> g(mutex_);
+    subscribers_[topic].push_back(std::move(h));
 }
 void MessageBus::subscribe(const std::string& topic, QueueHandle<Message> q) {
     if (!q) return;
@@ -318,19 +220,19 @@ void MessageBus::subscribe(const std::string& topic, QueueHandle<Message> q) {
     // 换线程/背压由队列自身的 DropPolicy 决定, 与直通共用同一张订阅表。
     subscribe(topic, [q](const Message& m) { q->tryPush(Message(m)); });
 }
-MessageBus::Subs MessageBus::snapshot(const std::string& topic) const {
-    std::lock_guard<std::mutex> g(mapMtx_);           // 仅在"取指针"这一瞬持锁
-    auto it = table_.find(topic);
-    return it == table_.end() ? nullptr : it->second;  // 之后遍历都在快照上, 不阻塞写者
-}
 void MessageBus::publish(const Message& m) {
     // 重入计数必须是每线程的: 共享计数会被无关线程顶高, 导致随机丢消息。
     // 只有 handler 里再 publish 同一主题才会累计, 超过 MAXR 直接丢弃而不是爆栈。
     static thread_local int  depth  = 0;
     static thread_local bool warned = false;
-    Subs subs = snapshot(m.payload.topic);             // 无锁读快照
-    if (!subs) return;
-    for (const auto& h : *subs) {
+    std::vector<Handler> handlers;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        auto it = subscribers_.find(m.payload.topic);
+        if (it == subscribers_.end()) return;
+        handlers = it->second;                         // 只拷贝轻量 std::function，出锁后调用
+    }
+    for (const auto& h : handlers) {
         if (++depth > MAXR) {
             --depth;
             if (!warned) {                             // 每线程只喊一次, 避免刷屏
@@ -346,24 +248,23 @@ void MessageBus::publish(const Message& m) {
     }
 }
 std::size_t MessageBus::subscriberCount(const std::string& topic) const {
-    Subs subs = snapshot(topic);
-    return subs ? subs->size() : 0;
+    std::lock_guard<std::mutex> g(mutex_);
+    auto it = subscribers_.find(topic);
+    return it == subscribers_.end() ? 0 : it->second.size();
 }
 
 // ==================================================================
-//  PresentationLayer — 装配 & 收包流水线
+//  PresentationLayer — 装配 & 收包流水线（MQTT 入站 + YongYaoCodec + HTTP 上报）
 // ==================================================================
-void PresentationLayer::init(const JsonPtr& config, IMessageBus* bus, IAuthService* auth) {
+PresentationLayer::PresentationLayer()
+    : codec_(new YongYaoCodec()) {}
+
+PresentationLayer::~PresentationLayer() = default;
+
+void PresentationLayer::init(const JsonPtr& config, IMessageBus* bus, AuthService* auth) {
     bus_  = bus;
     auth_ = auth;
-    // 注册信令 codec(演示统一用行分帧 JSON; 生产每种协议各自实现)
-    codecs_.add(std::make_shared<JsonLineCodec>(ProtocolId::MQTT));
-    codecs_.add(std::make_shared<JsonLineCodec>(ProtocolId::HTTP));
-    codecs_.add(std::make_shared<JsonLineCodec>(ProtocolId::WEBSOCKET));
-    codecs_.add(std::make_shared<JsonLineCodec>(ProtocolId::PRIVATE_TCP));
-    // 建四类信令端点并接到收包流水线
-    auto mqtt = std::make_shared<MqttEndpoint>();
-    // MQTT 是唯一真客户端: 从主配置取连接参数(与 app_config 的 mqtt_* 字段同名)
+    // MQTT 是唯一真实入站: 从主配置取连接参数(与 app_config 的 mqtt_* 字段同名)
     if (config) {
         const Json& c = *config;
         const std::string host = c.at("mqtt_ip").asString("");
@@ -373,7 +274,7 @@ void PresentationLayer::init(const JsonPtr& config, IMessageBus* bus, IAuthServi
             if (topic.empty() && !sip.empty()) topic = "/mengbian/intelligent/" + sip;
             std::string cid = c.at("mqtt_client_id").asString("");
             if (cid.empty() && !sip.empty()) cid = "mengbian-" + sip;
-            mqtt->configure(host,
+            mqtt_.configure(host,
                             static_cast<int>(c.at("mqtt_port").asInt(1883)),
                             cid,
                             c.at("mqtt_username").asString(""),
@@ -382,115 +283,95 @@ void PresentationLayer::init(const JsonPtr& config, IMessageBus* bus, IAuthServi
                             static_cast<int>(c.at("mqtt_qos").asInt(1)));
         }
     }
-    auto http = std::make_shared<HttpEndpoint>();
-    auto ws   = std::make_shared<WebSocketEndpoint>();
-    auto tcp  = std::make_shared<TcpEndpoint>();
-    // 四个端点是不同具体类型, 必须先收敛成 IEndpoint 基类指针数组再遍历
-    // (直接写 {mqtt, http, ws, tcp} 会因类型不同而推导失败)。
-    const std::shared_ptr<IEndpoint> eps[] = {mqtt, http, ws, tcp};
-    for (const auto& e : eps) { endpoints_.add(e); wireEndpoint(e); }
-    (void)config;
-}
-void PresentationLayer::wireEndpoint(const std::shared_ptr<IEndpoint>& e) {
-    const ProtocolId p = e->protocol();
-    // 收包回调: 把"原始主题 + 字节 + retain"交给按协议的 codec, 攒包解析后 publish 到总线。
-    IEndpoint* raw = e.get();
-    raw->onReceive([this, p](ConnId c, const std::string& topic, const ByteBuffer& b, bool retain) {
-        injectInbound(p, c, topic, b, retain);
+    mqtt_.onReceive([this](ConnId c, const std::string& topic, const ByteBuffer& b, bool retain) {
+        injectInbound(c, topic, b, retain);
     });
 }
-void PresentationLayer::injectInbound(ProtocolId p, ConnId c, const ByteBuffer& raw) {
-    injectInbound(p, c, std::string(), raw, false);
+
+void PresentationLayer::injectInbound(ConnId c, const ByteBuffer& raw) {
+    injectInbound(c, std::string(), raw, false);
 }
-void PresentationLayer::trustInbound(ProtocolId p, const std::string& topicPrefix) {
-    trusted_.emplace_back(p, topicPrefix);
+
+void PresentationLayer::trustInbound(const std::string& topicPrefix) {
+    trustedTopics_.emplace_back(topicPrefix);
 }
-bool PresentationLayer::topicTrusted(ProtocolId p, const std::string& topic) const {
+
+bool PresentationLayer::topicTrusted(const std::string& topic) const {
     if (topic.empty()) return false;
-    for (const auto& t : trusted_)
-        if (t.first == p && topic.rfind(t.second, 0) == 0) return true;
+    for (const auto& prefix : trustedTopics_)
+        if (topic.rfind(prefix, 0) == 0) return true;
     return false;
 }
-void PresentationLayer::injectInbound(ProtocolId p, ConnId c, const std::string& topic,
-                                       const ByteBuffer& raw, bool retain) {
+
+void PresentationLayer::injectInbound(ConnId c, const std::string& topic,
+                                      const ByteBuffer& raw, bool retain) {
     // 1) 端点前置过滤: retain 消息是历史快照, 巡检命令绝不能重放(Python 版同款)
     if (retain) { ++retainedDropped_; return; }
-    IProtocolCodec* codec = codecs_.get(p, CodecDir::INBOUND);
-    if (!codec) return;
-    codec->feed(raw);                                   // 2) 喂字节, 处理粘包/半包
+    // 2) 喂字节, 处理粘包/半包；MQTT 单条 payload 通常一次解出完整 JSON
+    codec_->feed(raw);
     Message m;
-    while (codec->decode(m)) {                          // 3) 一次 feed 可能解出多帧
+    while (codec_->decode(m)) {                         // 3) 一次 feed 可能解出多帧
         m.wireTopic = topic;
         m.retain    = retain;
-        m.source    = c;                                // ★ 先赋来源连接, 再做鉴权(旧实现顺序相反)
-        Session& sess = sessions_.create(c);
-        sess.lastHeartbeat = m.timestamp;
-        if (auth_ && !sess.authed) {
-            Permission role = Permission::NONE;
-            const std::string tok = m.payload.json ? (*m.payload.json)["token"].asString("") : "";
-            if (auth_->checkConnection(c)) { sess.authed = true; sess.role = Permission::OPERATOR; }
-            else if (auth_->checkJwt(tok, role)) { sess.authed = true; sess.role = role; }
-            else if (auth_->checkDeviceToken(m)) { sess.authed = true; sess.role = Permission::READ; }
+        m.source    = c;                                // ★ 先赋来源连接, 再做鉴权
+        // 4) 入站鉴权: 当前只有固定 MQTT 连接白名单 + 主题前缀信任
+        if (auth_ && !auth_->checkConnection(c) && !topicTrusted(topic)) {
+            ++unauthorizedDropped_;
+            continue;
         }
-        // 平台长连接可只按"协议 + 主题前缀"信任(永耀 MQTT 下发不带 token)
-        if (auth_ && !sess.authed && topicTrusted(p, topic)) {
-            sess.authed = true; sess.role = Permission::OPERATOR;
-        }
-        if (auth_ && !sess.authed) { ++unauthorizedDropped_; continue; }
-        if (bus_) bus_->publish(m);                     // 4) 归一消息进总线 -> L2
+        if (bus_) bus_->publish(m);                     // 5) 归一消息进总线 -> L2
     }
 }
+
 int PresentationLayer::report(const Message& m) {
-    // 任务级上报目标优先: 永耀报告必须 POST 到命令里的 alarm_upload, 不能当 MQTT 消息发出去。
-    if (!m.egressUrl.empty()) {
-        if (!http_) {
-            logx::warn("", "[egress] POST %s skipped: no http client configured\n",
-                         m.egressUrl.c_str());
-            return -3;                                  // 未配 HTTP 出站 -> 明确失败, 不静默
-        }
-        std::string body;
-        if (m.payload.json) body = m.payload.json->dump();      // 已编码好的 snake_case JSON
-        else body.assign(reinterpret_cast<const char*>(m.payload.bytes.data()), m.payload.bytes.size());
-        const std::string token = m.egressToken.empty() ? reportToken_ : m.egressToken;
-        const auto t0 = std::chrono::steady_clock::now();
-        const int code = http_->post(m.egressUrl, token, body);
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0).count();
-        const std::string size = (body.size() >= 1024)
-            ? std::to_string(body.size() / 1024) + "KB"
-            : std::to_string(body.size()) + "B";
-        // 每条上报一行结果: 报告数只代表"发出次数", 这一行才代表平台是否收下
-        if (code >= 200 && code < 300) {
-            logx::info("", "[egress] POST %s -> %d (%s, %lldms)\n",
-                        m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
-        } else {
-            logx::info("", "[egress] POST %s FAILED code=%d (%s, %lldms)\n",
-                        m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
-        }
-        return code;
+    // 当前出站统一走 HTTP POST；任务级 egressUrl 优先（永耀 alarm_upload / 图片上传地址）。
+    // 没有 egressUrl 就明确失败并告警，不再回落到 MQTT（MQTT 只收不发）。
+    if (m.egressUrl.empty()) {
+        logx::warn("", "[egress] drop topic=%s: no egressUrl (MQTT uplink unsupported)\n",
+                   m.payload.topic.c_str());
+        return -4;
     }
-    // 无 URL: 按来源协议端点发送(通用告警/心跳)
-    IEndpoint* ep = endpoints_.byProtocol(m.origin);
-    if (!ep) ep = endpoints_.byProtocol(ProtocolId::MQTT);
-    if (!ep) return -1;
-    ByteBuffer out;
-    IProtocolCodec* codec = codecs_.get(ep->protocol(), CodecDir::OUTBOUND);
-    if (!codec || !codec->encode(m, out)) return -2;
-    return ep->send(m.source, out);
+    if (!http_) {
+        logx::warn("", "[egress] POST %s skipped: no http client configured\n",
+                   m.egressUrl.c_str());
+        return -3;                                  // 未配 HTTP 出站 -> 明确失败, 不静默
+    }
+    std::string body;
+    if (m.payload.json) body = m.payload.json->dump();      // 已编码好的 snake_case JSON
+    else body.assign(reinterpret_cast<const char*>(m.payload.bytes.data()), m.payload.bytes.size());
+    const std::string token = m.egressToken.empty() ? reportToken_ : m.egressToken;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int code = http_->post(m.egressUrl, token, body);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+    const std::string size = (body.size() >= 1024)
+        ? std::to_string(body.size() / 1024) + "KB"
+        : std::to_string(body.size()) + "B";
+    // 每条上报一行结果: 报告数只代表"发出次数", 这一行才代表平台是否收下
+    if (code >= 200 && code < 300) {
+        logx::info("", "[egress] POST %s -> %d (%s, %lldms)\n",
+                   m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
+    } else {
+        logx::info("", "[egress] POST %s FAILED code=%d (%s, %lldms)\n",
+                   m.egressUrl.c_str(), code, size.c_str(), static_cast<long long>(ms));
+    }
+    return code;
 }
+
 // G-1 上报邮箱容量上限: 与"水位替代无限增长"硬规约一致, 满则丢最旧(告警上报允许极小概率丢旧值,
 //   生产可改为落盘重试队列)。这里取一个足够宽松、又防失控的定值。
 static constexpr std::size_t EGRESS_CAP = 1024;
 
 void PresentationLayer::start() {
-    endpoints_.startAll();
-    // 起 T-Egress 上报消费线程: 总线直通只入队, 本线程负责编码 + send, 把网络 I/O 移出 L2 线程。
+    mqtt_.connect("");
+    // 起 T-Egress 上报消费线程: 总线直通只入队, 本线程负责 HTTP POST, 把网络 I/O 移出 L2 线程。
     if (!egressOn_.exchange(true)) {
         egressTh_ = std::thread(&PresentationLayer::egressLoop, this);
     }
 }
+
 void PresentationLayer::stop() {
-    endpoints_.stopAll();
+    mqtt_.close();
     // 先让 egress 线程退出等待, 再把残留邮箱项在本线程内同步排干, 避免丢最后几条上报。
     if (egressOn_.exchange(false)) {
         egressCv_.notify_all();
@@ -515,7 +396,7 @@ void PresentationLayer::enqueueEgress(const Message& m) {
             egressQ_.pop_front();                                  // 满则丢最旧(有界, 防失控增长)
             const std::size_t dropped = ++egressDropped_;
             logx::info("", "[egress] mailbox full (%zu), dropping oldest report (total dropped %zu)\n",
-                        EGRESS_CAP, dropped);
+                       EGRESS_CAP, dropped);
         }
         egressQ_.push_back(m);                                      // 拷一份入队, 所有权交给消费者
     }
@@ -534,7 +415,7 @@ void PresentationLayer::egressLoop() {
             }
             m = std::move(egressQ_.front());
             egressQ_.pop_front();
-        }                                            // 出锁后再做慢操作(网络 send), 不阻塞生产者入队
+        }                                            // 出锁后再做慢操作(HTTP POST), 不阻塞生产者入队
         report(m);
     }
 }

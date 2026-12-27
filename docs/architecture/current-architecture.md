@@ -7,7 +7,7 @@
 
 | 层 | 目录 | 职责 | 关键类型 |
 |---|---|---|---|
-| L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | 协议端点、会话/鉴权、codec 归一、`MessageBus`、egress 邮箱与 HTTP 出口 | `PresentationLayer`、`YongYaoCodec`、`MessageBus`、`CurlCliImageUploader` |
+| L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | MQTT 入站、连接/主题鉴权、`YongYaoCodec` 归一、`MessageBus`、egress 邮箱与 HTTP 出口 | `PresentationLayer`、`MqttEndpoint`、`YongYaoCodec`、`AuthService`、`MessageBus`、`CurlCliImageUploader` |
 | L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告组装 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`InspectionJudge`、`PersonOrchestrator` |
 | L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`RockchipHal` |
 | 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
@@ -66,5 +66,6 @@
 ## 6. 与历史设计的差异（摘要）
 
 - 已删除：`Lane`、`ILink`/`DirectLink`/`QueueLink`/`makeLink`、`SpscRing`、运行期 `resizeThreads`、监控线程、通用巡检链（`submitTask`/`runInspection`/`onDetection`/`evt/detect`/`PresetManager`/`PolicyEngine` 等）。
+- L1 已收敛为真实使用的 MQTT 入站 + HTTP 出站：删除空实现的 TCP/HTTP/WebSocket 端点与 `EndpointManager`、`CodecRegistry`/`JsonLineCodec`/`IProtocolCodec` 抽象、`SessionManager`/JWT/DeviceToken 通用鉴权；`PresentationLayer` 直接持有 `MqttEndpoint` 和 `YongYaoCodec`，鉴权仅保留连接白名单 + 主题前缀信任，`MessageBus` 改为普通 mutex + 出锁调用，报告在 `egressUrl` 为空时明确失败，不再回落到空 `MqttEndpoint::send()`。
 - `DeviceStatusCache` 现仅在各设备 `open()/close()`（及未被启动的 `heartbeat()`）里写入；`DeviceControlService::readSensor()` 无调用者，当前业务没有消费方。
 - 旧的“多文件类交互/下钻设计”已移到 [docs/design-history/](../design-history/)，仅供追溯。

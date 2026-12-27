@@ -60,19 +60,20 @@
 //   encode() 对该形状原样透传（assembleYyReport 产出的即此形状，与现役实现字节级一致）。
 //   注意：harbor_box/py/ 下其他工程的协议文档与本产品无关，不作为本协议依据。
 //
-// 分帧策略：feed() 攒包 + decode() 按"字符串转义感知的大括号配平"提取完整 JSON 对象，
-//   一次 feed 可解出多条命令，天然容忍 TCP 粘包/半包；MQTT 单条 pub 天然完整，本实现更稳。
+// 分帧策略：MQTT 单条 pub 天然完整；保留 feed() 缓冲是为兼容离线注入/分段测试和后续可能的
+//   流式传输（按转义感知的大括号配平提取完整 JSON 对象）。当前 L1 只有 MQTT 一条真实入站。
 #ifndef IOTBOX_YONGYAO_CODEC_H
 #define IOTBOX_YONGYAO_CODEC_H
 
+#include <cstddef>
 #include <string>
 
+#include "iotbox/core/common.h"
 #include "iotbox/core/topics.h"
-#include "iotbox/presentation/presentation.h"
 
 namespace iotbox {
 
-class YongYaoCodec : public IProtocolCodec {
+class YongYaoCodec {
 public:
     // 归一主题：值统一在 iotbox/core/topics.h，这里只是既有引用的别名
     // （新代码直接用 topics::kCmdInspection 等，不要再加第二份字面量）
@@ -83,10 +84,10 @@ public:
     static constexpr const char* TOPIC_EVT_REPORT          = topics::kEvtInspectionReport;
 
     explicit YongYaoCodec(ProtocolId p = ProtocolId::MQTT) : proto_(p) {}
-    ProtocolId protocol() const override { return proto_; }
-    int  feed(const ByteBuffer& chunk) override;
-    bool decode(Message& out) override;
-    bool encode(const Message& m, ByteBuffer& out) override;
+    ProtocolId protocol() const { return proto_; }
+    int  feed(const ByteBuffer& chunk);                     // 投喂字节/完整 payload, 返回消费字节数
+    bool decode(Message& out);                              // 缓冲内若有完整帧 -> 归一消息
+    bool encode(const Message& m, ByteBuffer& out);         // 消息 -> 待发送字节
 
 private:
     // task_config[] -> tasks[] 的归一（只在这里认识永耀的蛇形字段名）
@@ -95,7 +96,7 @@ private:
     Json normalizeSnapshotTasks(Json& taskConfig);
 
     ProtocolId  proto_;
-    std::string buf_;              // 粘包缓冲
+    std::string buf_;              // 粘包/分段缓冲
     std::size_t overflowDropped_ = 0;    // 超限报文丢弃数
     std::size_t badFrameDropped_ = 0;    // 非法 JSON 帧丢弃数
     std::size_t rejectedTasks_   = 0;    // 缺 alarm_upload/camera_channel 被拒的子任务数

@@ -9,7 +9,7 @@
 平台 JSON
   │  (MQTT / 注入)
   ▼
-YongYaoCodec ──归一 JSON──► MessageBus
+MqttEndpoint ──retain/topic 过滤──► YongYaoCodec ──连接/主题鉴权──► MessageBus
                               │  cmd/inspection · cmd/snapshot · cmd/inspection-stop
                               ▼  (lambda: orch.submit(m))
                     InspectionOrchestrator (TypedUnitBase<OrchMessage>)
@@ -75,4 +75,4 @@ YongYaoCodec ──归一 JSON──► MessageBus
 
 ## 6. 报告出口（L1 egress）
 
-装配根把 `kEvtInspectionReport` 订阅到 `PresentationLayer::enqueueEgress()`；egress 线程对 `Message.egressUrl` 发 HTTP POST（带 `egressToken`），网络 I/O 不阻塞巡检状态机。图片上传（inspection/silent）由编排者经 `IImageUploader` 直接发 HTTP，不经 egress 队列。
+装配根把 `kEvtInspectionReport` 订阅到 `PresentationLayer::enqueueEgress()`；egress 线程对 `Message.egressUrl` 发 HTTP POST（带 `egressToken`），网络 I/O 不阻塞巡检状态机。`egressUrl` 为空时 `report()` 明确返回失败并告警，不做 MQTT 回落（MQTT 只收不发）。图片上传（inspection/silent）由编排者经 `IImageUploader` 直接发 HTTP，不经 egress 队列。

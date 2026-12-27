@@ -18,6 +18,7 @@
 #include "iotbox/core/json.h"
 #include "iotbox/core/topics.h"
 #include "iotbox/business/business.h"
+#include "iotbox/presentation/presentation.h"
 #include "iotbox/presentation/yongyao_codec.h"
 #include "iotbox/config/app_config.h"
 #include "iotbox/vision/ecc_offset.h"

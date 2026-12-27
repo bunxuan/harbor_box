@@ -127,9 +127,8 @@ int main(int argc, char** argv) {
     PresentationLayer layer;
     layer.init(cfg.configJson, &bus, &auth);
     layer.setReportToken(cfg.token);
-    layer.trustInbound(ProtocolId::MQTT, cfg.mqttTopic);
-    // 下行只一套协议(2026-12 现场新格式)，不再按配置切版本
-    layer.codecs().add(std::make_shared<YongYaoCodec>());
+    // 下行只一套协议(2026-12 现场新格式)，YongYaoCodec 由 PresentationLayer 内置持有
+    layer.trustInbound(cfg.mqttTopic);
 
     CurlCliHttpClient curlHttp(10);
     RecordingHttpClient recordingHttp;
