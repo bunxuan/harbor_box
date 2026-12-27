@@ -110,6 +110,25 @@ public:
     std::string lastUrl, lastToken, lastBody;
 };
 
+// 干跑/测试用图片上传实现：不写临时文件、不发网络，记录次数与最近一次元信息。
+class RecordingImageUploader final : public IImageUploader {
+public:
+    int upload(const ImageUploadRequest& req) override {
+        lastUrl = req.url;
+        lastKind = req.kind;
+        lastLen = req.len;
+        lastPresetSn = req.presetSn;
+        lastChannel = req.channel;
+        ++count;
+        return 200;
+    }
+    std::size_t count = 0;
+    std::string lastUrl, lastChannel;
+    int lastPresetSn = 0;
+    std::size_t lastLen = 0;
+    ImageUploadKind lastKind = ImageUploadKind::INSPECTION;
+};
+
 // 生产桥接：调用系统 curl（HTTPS 用 -k 兼容现场自签证书）。
 // 只负责把已编码好的 JSON POST 出去并返回 HTTP 状态码；与 Python 的 requests.post 等价。
 class CurlCliHttpClient final : public IHttpClient {
@@ -158,6 +177,7 @@ public:
 
     void init(const JsonPtr& config, IMessageBus* bus, AuthService* auth);  // 配置 MQTT + 绑总线/鉴权
     void start();                                                            // 起 MQTT 连接 + egress 线程
+    void stopInbound();                                                      // 只停入站(MQTT)，保留 egress 排空
     void stop();
 
     // 测试/离线注入: 模拟 MQTT 收到完整 payload（无主题 / 带主题）
@@ -180,6 +200,11 @@ public:
     std::size_t retainedDropped()   const { return retainedDropped_; }
     std::size_t unauthorizedDropped() const { return unauthorizedDropped_; }
     std::size_t egressDropped()     const { return egressDropped_; }
+    std::size_t egressQueuedBytes() const {
+        std::lock_guard<std::mutex> g(egressMtx_);
+        return egressBytes_;
+    }
+    static constexpr std::size_t egressByteCapacity() { return 16u * 1024u * 1024u; }  // 16 MiB
 private:
     void egressLoop();
     bool topicTrusted(const std::string& topic) const;
@@ -195,9 +220,11 @@ private:
     std::atomic<std::size_t> unauthorizedDropped_{0};
 
     // 上报邮箱: 生产者=总线直通(任意线程), 消费者=egress 线程, 互斥+条件变量解耦。
-    std::mutex              egressMtx_;
+    //   条数(1024)与总字节(16MiB)双封顶，避免 base64 报告把内存撑爆。
+    mutable std::mutex      egressMtx_;
     std::condition_variable egressCv_;
-    std::deque<Message>     egressQ_;
+    std::deque<std::pair<Message, std::size_t>> egressQ_;
+    std::size_t             egressBytes_ = 0;
     std::atomic<bool>       egressOn_{false};
     std::atomic<std::size_t> egressDropped_{0};
     std::thread             egressTh_;

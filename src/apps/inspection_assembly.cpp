@@ -201,6 +201,13 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
         err = "no inspector selected (wantRknn=false 且 wantMock=false)";
         return false;
     }
+    // 路线展开前按推理实现的实际模型能力过滤标定点，避免无模型类型被当成“未检出”上报。
+    if (inspector) {
+        orch.setSupportedTypes(inspector->supportedTypeMask());
+        logx::info("", "[assembly] supported types=%s (mask=0x%x)",
+                   InspectionJudge::maskToString(inspector->supportedTypeMask()).c_str(),
+                   inspector->supportedTypeMask());
+    }
 
     // —— 6) ECC 偏移 ——
 #ifdef IOTBOX_ASSEMBLY_WITH_ECC
@@ -254,15 +261,15 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
     inf->attach(&cam->pool(), inspector, &orch);
     orch.attachInspectionUnits(capByChannel, inf.get());   // 按实际本地通道号绑定(单通道 2/3 不再是通道 1)
 
-    // —— 9) 抓图上传（配了任一地址才建；全空 = 只出报告不传图） ——
+    // —— 9) 抓图上传：始终创建，任务级 upload_url 优先；未配默认地址时由任务地址决定是否发 ——
     //    一个执行器两个出口：任务没带 upload_url 时按接口形态回落下面两个默认地址。
-    if (!cfg.snapshotUploadUrl.empty() || !cfg.silentUploadUrl.empty()) {
-        uploader.reset(new CurlCliImageUploader());
-        orch.setImageUploader(uploader.get());
-        orch.setUploadDefaults(cfg.snapshotUploadUrl, cfg.silentUploadUrl);
-        logx::info("", "[assembly] image upload: inspection=%s silent=%s",
-                   cfg.snapshotUploadUrl.c_str(), cfg.silentUploadUrl.c_str());
-    }
+    if (opt.dryRun) uploader.reset(new RecordingImageUploader());
+    else            uploader.reset(new CurlCliImageUploader());
+    orch.setImageUploader(uploader.get());
+    orch.setUploadDefaults(cfg.snapshotUploadUrl, cfg.silentUploadUrl);
+    logx::info("", "[assembly] image upload=%s inspection=%s silent=%s",
+               opt.dryRun ? "recording" : "curl",
+               cfg.snapshotUploadUrl.c_str(), cfg.silentUploadUrl.c_str());
     // 静默检测双阈值：>= low 传我们的检测服务，>= high 照常上报永耀（config.json 可改）
     orch.setConfidenceThresholds(cfg.confidenceLowThreshold, cfg.confidenceHighThreshold);
     logx::info("", "[assembly] confidence thresholds: low=%.2f (silent) high=%.2f (yongyao)",

@@ -125,6 +125,21 @@ unsigned InspectionJudge::algoTypeMask(const std::string& algo) {
     return 0;
 }
 
+std::string InspectionJudge::algoNameOfType(int type) {
+    switch (type) {
+        case 1: return "meterreading";
+        case 2: return "switchvalue";
+        case 3: return "buttonlightstatus";
+        case 4: return "dooropen";
+        case 5: return "glassbroken";
+        case 6: return "oilleakage";
+        case 7: return "metalcorrosion";
+        case 8: return "surfaceoilstain";
+        case 9: return "insulatorbreakage";
+        default: return std::string();
+    }
+}
+
 std::string InspectionJudge::maskToString(unsigned mask) {
     if (mask == kAlgoAll) return "all";
     std::string s;

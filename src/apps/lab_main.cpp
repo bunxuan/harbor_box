@@ -163,9 +163,11 @@ int main(int argc, char** argv) {
                static_cast<int>(a.orch.phase()), a.orch.processedCount(),
                a.orch.reportCount(), a.orch.abortedCount());
 
-    a.orch.stop();
+    if (a.orch.phase() == InspPhase::DONE) a.orch.waitUploadsIdle(5000);
+    a.orch.requestStop();
     for (auto& c : a.caps) c->stop();
     a.inf->stop();
+    a.orch.stop();
     if (a.cam) a.cam->close();
     // 成功判据: 出过报告(巡检) 或 至少完成一个点(图片采集没有报告, reports 恒为 0)
     return (a.orch.reportCount() > 0 || a.orch.processedCount() > 0) ? 0 : 7;

@@ -76,6 +76,41 @@ public:
     }
 };
 
+// 阻塞式上传器：验证图片上传异步化——worker 卡在网络调用时编排线程仍能完成任务收口。
+class BlockingUploader final : public IImageUploader {
+public:
+    int upload(const ImageUploadRequest& req) override {
+        std::unique_lock<std::mutex> lk(m_);
+        ++entered_;
+        lastLen_ = req.len;
+        cv_.notify_all();
+        cv_.wait(lk, [this] { return release_; });
+        ++completed_;
+        return 200;
+    }
+    bool waitEntered(int timeoutMs) {
+        std::unique_lock<std::mutex> lk(m_);
+        return cv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this] { return entered_ > 0; });
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            release_ = true;
+        }
+        cv_.notify_all();
+    }
+    int entered() const { std::lock_guard<std::mutex> lk(m_); return entered_; }
+    int completed() const { std::lock_guard<std::mutex> lk(m_); return completed_; }
+    std::size_t lastLen() const { std::lock_guard<std::mutex> lk(m_); return lastLen_; }
+private:
+    mutable std::mutex m_;
+    std::condition_variable cv_;
+    bool release_ = false;
+    int entered_ = 0;
+    int completed_ = 0;
+    std::size_t lastLen_ = 0;
+};
+
 // 构造永耀下发命令 JSON（现行新协议形状：task 级 algo 逗号串 + preset_bus_id=null）。
 //   chCount > 0: 复刻真实命令形状(通道数截断, 预置位数量取真实值 157/155/53)——协议测试用;
 //   chCount == 0: 单通道任务, 预置位编号 from..to —— 执行单元测试用。
@@ -570,6 +605,7 @@ int main() {
         ByteBuffer cmdRaw = toBytes(makeCommand("t8-run", 0, 2, 6));
         layer.injectInbound(1, cmdRaw);
         std::this_thread::sleep_for(800ms);
+        orch.waitUploadsIdle(2000);   // 异步上传队列排空后再断言记录
 
         check(orch.processedCount() == 4, "T8.1 all 4 business points judged");
         check(orch.reportCount() == 2 && http.postCount() == 2,
@@ -593,6 +629,7 @@ int main() {
             "\"task_config\":[{\"task_name\":77,\"upload_url\":\"http://snap.test/upload\"}]}";
         layer.injectInbound(1, toBytes(snapCmd));
         std::this_thread::sleep_for(800ms);
+        orch.waitUploadsIdle(2000);   // 异步上传队列排空后再断言记录
         int insUp = 0;
         bool got2 = false, got3 = false, got5 = false, got6 = false, urlOk = true, bytesOk = true;
         for (const auto& u : up.reqs) {
@@ -888,6 +925,376 @@ int main() {
         check(orch.phase() == InspPhase::MOVING && orch.abortedCount() == 0,
               "T11.5 channel=2 capture unit is attached under local channel 2");
         cap.stop();
+    }
+
+    // ============ T12. 第一批现场可靠性与边界 ============
+    std::printf("-- T12 field reliability fixes --\n");
+    {
+        // 归一 snapshot task 形态：inspect_main 直接 JSON 入口据此识别 kCmdSnapshot（无需 presets）。
+        YongYaoCodec sc;
+        Message sm;
+        sc.feed(toBytes("{\"event\":\"/snapshot_task_config\",\"message_id\":\"t12-snap\","
+                        "\"task_config\":[{\"task_name\":1,\"upload_url\":\"http://u/s\"}]}"));
+        const bool dec = sc.decode(sm) && sm.payload.topic == topics::kCmdSnapshot &&
+                         sm.payload.json && sm.payload.json->at("tasks").isArray() &&
+                         sm.payload.json->at("tasks").size() == 1;
+        const bool shapeOk = [&]() {
+            if (!sm.payload.json) return false;
+            Json tasks = sm.payload.json->at("tasks");
+            if (!tasks.isArray() || tasks.size() != 1) return false;
+            Json t0 = tasks[0];
+            return t0.has("uploadUrl") && !t0.has("presets") && !t0.has("alarmUpload");
+        }();
+        check(dec && shapeOk,
+              "T12.0 normalized snapshot task carries uploadUrl without presets/alarmUpload");
+    }
+    {
+        // 能力校验：supportedTypes 不含的标定类型在 route 展开时过滤，不生成假“未检出”。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3568);
+        rt.init(ps);
+        auto makeTask = [](const char* msgId, const char* taskName, const char* algo) {
+            Json cmd = Json::object();
+            cmd["message_id"] = Json(msgId);
+            Json tasks = Json::array();
+            Json t = Json::object();
+            t["taskName"] = Json(taskName);
+            t["cameraSipId"] = Json("sip");
+            t["cameraChannel"] = Json("ch1");
+            t["alarmUpload"] = Json("http://u");
+            Json algos = Json::array(); algos.push_back(Json(algo));
+            t["algos"] = algos;
+            Json psArr = Json::array();
+            Json p = Json::object(); p["presetId"] = Json(2); p["presetName"] = Json("p2");
+            psArr.push_back(p);
+            t["presets"] = psArr;
+            tasks.push_back(t);
+            cmd["tasks"] = tasks;
+            return makeJson(std::move(cmd));
+        };
+        auto send = [](InspectionOrchestrator& orch, const JsonPtr& json) {
+            CommandMsg cm;
+            cm.topic = topics::kCmdInspection;
+            cm.json = json;
+            OrchMessage om(std::move(cm));
+            orch.handleNow(om);
+        };
+
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c1; c1.type = 1; c1.presetSn = 2;
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 10, c1);
+        orch.setCalibration(1, 11, c2);
+        orch.setSupportedTypes(1u << 2);                 // 只支持开关(type2)
+        send(orch, makeTask("t12-cap-all", "task", "all"));
+        check(orch.phase() == InspPhase::DONE && orch.abortedCount() == 1,
+              "T12.1 capability filter drops unsupported type1 point, keeps supported type2");
+        const std::size_t aborted1 = orch.abortedCount();
+        send(orch, makeTask("t12-cap-unsup", "task", "meterreading"));
+        check(orch.phase() == InspPhase::DONE && orch.abortedCount() == aborted1 &&
+              orch.processedCount() == 0,
+              "T12.2 task asking only unsupported type produces no points and no false verdict");
+        orch.stop();
+    }
+    {
+        // 推理失败与正常未检出分离：整帧失败全跳过；部分失败只跳过受影响类型。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3568);
+        rt.init(ps);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c1; c1.type = 1; c1.presetSn = 2;
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 10, c1);
+        orch.setCalibration(1, 11, c2);
+        YyCaptureUnit cap;
+        cap.configure(ps.stream);
+        cap.init(rt);
+        orch.attachInspectionUnits(&cap, nullptr);       // 不启动采图：让 route 保持在途以注入识别事件
+
+        auto sendTask = [&orch](const char* msgId, const char* taskName) {
+            Json cmd = Json::object();
+            cmd["message_id"] = Json(msgId);
+            Json tasks = Json::array();
+            Json t = Json::object();
+            t["taskName"] = Json(taskName);
+            t["cameraSipId"] = Json("sip");
+            t["cameraChannel"] = Json("ch1");
+            t["alarmUpload"] = Json("http://u");
+            Json algos = Json::array(); algos.push_back(Json("all"));
+            t["algos"] = algos;
+            Json psArr = Json::array();
+            Json p = Json::object(); p["presetId"] = Json(2); p["presetName"] = Json("p2");
+            psArr.push_back(p);
+            t["presets"] = psArr;
+            tasks.push_back(t);
+            cmd["tasks"] = tasks;
+            CommandMsg cm;
+            cm.topic = topics::kCmdInspection;
+            cm.json = makeJson(std::move(cmd));
+            OrchMessage om(std::move(cm));
+            orch.handleNow(om);
+        };
+
+        sendTask("t12-fail", "task");
+        check(orch.phase() == InspPhase::MOVING && orch.progress().total == 2,
+              "T12.3 route stays active before injected failure event");
+        RecognizedEvent failEv;
+        failEv.routeId = "t12-fail#ch1#task";
+        failEv.channel = 1;
+        failEv.presetSn = 2;
+        failEv.status = InferenceStatus::ExecutionFailed;   // failedTypeMask=0 -> 整帧不可用
+        OrchMessage failMsg(failEv);
+        orch.handleNow(failMsg);
+        check(orch.phase() == InspPhase::DONE && orch.reportCount() == 0 &&
+              orch.processedCount() == 0 && orch.progress().skipped == 2,
+              "T12.4 ExecutionFailed skips all points without 'not detected' platform reports");
+
+        sendTask("t12-part", "task");
+        RecognizedEvent partEv;
+        partEv.routeId = "t12-part#ch1#task";
+        partEv.channel = 1;
+        partEv.presetSn = 2;
+        partEv.status = InferenceStatus::PartialFailure;
+        partEv.failedTypeMask = 1u << 1;                    // 指针/type1 失败，type2 仍有效
+        OrchMessage partMsg(partEv);
+        orch.handleNow(partMsg);
+        check(orch.phase() == InspPhase::DONE && orch.progress().skipped == 1 &&
+              orch.processedCount() == 1 && orch.reportCount() == 1,
+              "T12.5 PartialFailure skips only failed type1 and still judges type2");
+
+        orch.requestStop();
+        cap.stop();
+        orch.stop();
+    }
+    {
+        // 停止屏障：start 已入队但未处理时 requestStop，旧 start 作废；stop 后新 start 仍可执行。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3568);
+        rt.init(ps);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 11, c2);
+        auto makeMsg = [](const char* msgId, const char* taskName) {
+            Json cmd = Json::object();
+            cmd["message_id"] = Json(msgId);
+            Json tasks = Json::array();
+            Json t = Json::object();
+            t["taskName"] = Json(taskName);
+            t["cameraSipId"] = Json("sip");
+            t["cameraChannel"] = Json("ch1");
+            t["alarmUpload"] = Json("http://u");
+            Json algos = Json::array(); algos.push_back(Json("switchvalue"));
+            t["algos"] = algos;
+            Json psArr = Json::array();
+            Json p = Json::object(); p["presetId"] = Json(2); p["presetName"] = Json("p2");
+            psArr.push_back(p);
+            t["presets"] = psArr;
+            tasks.push_back(t);
+            cmd["tasks"] = tasks;
+            Message m;
+            m.type = MsgType::COMMAND;
+            m.payload.topic = topics::kCmdInspection;
+            m.payload.json = makeJson(std::move(cmd));
+            return m;
+        };
+        const Message oldStart = makeMsg("bar-old", "task");
+        orch.submit(oldStart);
+        orch.requestStop();                              // 在编排线程处理前停止
+        orch.start();
+        std::this_thread::sleep_for(150ms);
+        check(orch.phase() == InspPhase::DONE && orch.abortedCount() == 0 &&
+              orch.progress().total == 0,
+              "T12.6 queued start submitted before stop is ignored by stop barrier");
+
+        const Message newStart = makeMsg("bar-new", "task");
+        orch.submit(newStart);
+        bool closed = false;
+        for (int i = 0; i < 40; ++i) {
+            if (orch.abortedCount() == 1 && orch.phase() == InspPhase::DONE) { closed = true; break; }
+            std::this_thread::sleep_for(50ms);
+        }
+        check(closed, "T12.7 start submitted after stop still executes and closes");
+        orch.stop();
+    }
+    {
+        // 异步图片上传：worker 阻塞在网络调用时，采图任务仍能很快收口；帧已复制为请求自有字节。
+        MessageBus bus;
+        DeviceManager devices;
+        auto dev = std::make_unique<NvrDevice>(8, 4096);
+        DeviceConfig dc; dc.id = 7122; dc.type = DeviceType::NVR; dc.name = "nvr-async";
+        dev->open(dc);
+        NvrDevice* raw = dev.get();
+        const DeviceId camId = dc.id;
+        devices.registerDevice(std::move(dev));
+        DeviceControlService control; control.attach(&devices);
+
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        YyCaptureUnit capUnit;
+        capUnit.configure(ps.stream);
+        capUnit.init(rt);
+        YyInferUnit infUnit;
+        infUnit.configure(ps.detect);
+        infUnit.init(rt);
+        HikConfig hc; hc.dwellMs = 20;
+        MockInspector ins;
+        capUnit.attach(&devices, &control, camId, &raw->pool(), hc, &orch);
+        infUnit.attach(&raw->pool(), &ins, &orch);
+        orch.attach(rt, nullptr, &bus, nullptr);
+        orch.attachInspectionUnits(&capUnit, &infUnit);
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 2, c2);
+        BlockingUploader blocking;
+        orch.setImageUploader(&blocking);
+        orch.setUploadDefaults("", "");                 // 任务自带 uploadUrl 时即使默认地址为空也要上传
+
+        capUnit.start();
+        infUnit.start();
+        orch.start();
+
+        Json sc = Json::object();
+        sc["message_id"] = Json("t12-async");
+        Json tasks = Json::array();
+        Json st = Json::object();
+        st["taskName"] = Json("snap");
+        st["cameraSipId"] = Json("sip");
+        st["cameraChannel"] = Json("ch1");
+        st["uploadUrl"] = Json("http://snap.test/upload");
+        tasks.push_back(st);
+        sc["tasks"] = tasks;
+        Message msg;
+        msg.type = MsgType::COMMAND;
+        msg.payload.topic = topics::kCmdSnapshot;
+        msg.payload.json = makeJson(std::move(sc));
+        orch.submit(msg);
+
+        const bool entered = blocking.waitEntered(3000);
+        bool done = false;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (orch.phase() == InspPhase::DONE) { done = true; break; }
+            std::this_thread::sleep_for(20ms);
+        }
+        check(entered && done && orch.processedCount() == 1 &&
+              blocking.completed() == 0 && blocking.lastLen() > 0 &&
+              orch.uploadSuccessCount() == 0,
+              "T12.8 async upload: capture task closes while uploader still blocked; JPEG owns bytes");
+        blocking.release();
+        check(orch.waitUploadsIdle(2000) && blocking.completed() == 1 &&
+              orch.uploadSuccessCount() == 1,
+              "T12.9 upload worker completes later and records success");
+
+        orch.requestStop();
+        capUnit.stop();
+        infUnit.stop();
+        orch.stop();
+    }
+    {
+        // 报告 egress 字节预算：16MiB 总预算，超出时淘汰最旧并累计 dropped。
+        PresentationLayer layer;
+        AuthService auth;
+        layer.init(JsonPtr{}, nullptr, &auth);
+        RecordingHttpClient http;
+        layer.setHttpClient(&http);
+        Json big = Json::object();
+        big["x"] = Json(std::string(9u * 1024u * 1024u, 'a'));
+        Message m;
+        m.type = MsgType::EVENT;
+        m.payload.topic = topics::kEvtInspectionReport;
+        m.payload.json = makeJson(std::move(big));
+        layer.enqueueEgress(m);
+        layer.enqueueEgress(m);
+        check(PresentationLayer::egressByteCapacity() == 16u * 1024u * 1024u &&
+              layer.egressDropped() == 1 &&
+              layer.egressQueuedBytes() <= PresentationLayer::egressByteCapacity() &&
+              layer.egressQueuedBytes() >= 9u * 1024u * 1024u,
+              "T12.10 egress mailbox enforces 16MiB byte budget and drops oldest report");
+        layer.stop();
+        check(layer.egressQueuedBytes() == 0,
+              "T12.11 egress stop drains queue and resets byte accounting");
+    }
+
+    {
+        // 队列拒绝/丢弃必须把 route 收口，不能因事件丢失永远卡在 MOVING。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3568);
+        rt.init(ps);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c1; c1.type = 1; c1.presetSn = 2;
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 10, c1);
+        orch.setCalibration(1, 11, c2);
+        YyCaptureUnit cap;
+        cap.configure(ps.stream);
+        cap.init(rt);
+        orch.attachInspectionUnits(&cap, nullptr);
+        auto sendTask = [&orch](const char* msgId, const char* taskName) {
+            Json cmd = Json::object();
+            cmd["message_id"] = Json(msgId);
+            Json tasks = Json::array();
+            Json t = Json::object();
+            t["taskName"] = Json(taskName);
+            t["cameraSipId"] = Json("sip");
+            t["cameraChannel"] = Json("ch1");
+            t["alarmUpload"] = Json("http://u");
+            Json algos = Json::array(); algos.push_back(Json("all"));
+            t["algos"] = algos;
+            Json psArr = Json::array();
+            Json p = Json::object(); p["presetId"] = Json(2); p["presetName"] = Json("p2");
+            psArr.push_back(p);
+            t["presets"] = psArr;
+            tasks.push_back(t);
+            cmd["tasks"] = tasks;
+            CommandMsg cm;
+            cm.topic = topics::kCmdInspection;
+            cm.json = makeJson(std::move(cmd));
+            OrchMessage om(std::move(cm));
+            orch.handleNow(om);
+        };
+
+        sendTask("t12-drop-cap", "task");
+        orch.onCapturedDropped("t12-drop-cap#ch1#task", 2);
+        check(orch.phase() == InspPhase::DONE && orch.progress().skipped == 2 &&
+              orch.reportCount() == 0 && orch.abortedCount() == 0,
+              "T12.12 captured event drop closes route via skipped accounting");
+
+        sendTask("t12-drop-inf", "task");
+        orch.onRecognizedDropped("t12-drop-inf#ch1#task", 2);
+        check(orch.phase() == InspPhase::DONE && orch.progress().skipped == 2 &&
+              orch.reportCount() == 0,
+              "T12.13 recognized event drop closes route via skipped accounting");
+
+        sendTask("t12-drop-route", "task");
+        orch.onRouteDropped("t12-drop-route#ch1#task");
+        check(orch.phase() == InspPhase::DONE && orch.abortedCount() == 2 &&
+              orch.progress().skipped == 2,
+              "T12.14 dropped capture RunRequest closes route via aborted/skipped accounting");
+
+        orch.requestStop();
+        cap.stop();
+        orch.stop();
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

@@ -32,8 +32,9 @@ public:
 
     bool load(const RknnInspectorConfig& cfg, std::string& err);
 
-    void recognize(int channel, int presetSn, const FrameHandle& frame,
-                   FrameBlockPool& pool, std::vector<YyRecognition>& out) override;
+    InferenceResult recognize(int channel, int presetSn, const FrameHandle& frame,
+                              FrameBlockPool& pool) override;
+    unsigned supportedTypeMask() const override;
 
 private:
     struct Impl;

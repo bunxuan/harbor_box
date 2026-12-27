@@ -137,6 +137,21 @@ void InspectionOrchestrator::onRecognized(RecognizedEvent& ev) {
             ++st->skipped;
             continue;
         }
+        // 推理失败与“正常未检出”严格分离：整帧失败(failedTypeMask=0)跳过全部点；
+        //   部分失败只跳过受影响类型，绝不能用空 recs 生成“未检出/读数 0”的平台报告。
+        if (ev.status != InferenceStatus::Success) {
+            const unsigned typeBit = (it->second.type > 0 && it->second.type < 32)
+                ? (1u << it->second.type) : 0u;
+            const bool allFailed = (ev.failedTypeMask == 0);
+            const bool thisFailed = allFailed || (typeBit != 0 && (ev.failedTypeMask & typeBit));
+            if (thisFailed) {
+                logx::warn("", "[preset %d/bus %d] inference %s (failedTypes=%s) -> skipped, no report",
+                           sn, bus, inferenceStatusName(ev.status),
+                           InspectionJudge::maskToString(ev.failedTypeMask).c_str());
+                ++st->skipped;
+                continue;
+            }
+        }
         const YyJudgeResult r = judge_.judge(recs, it->second,
                                              static_cast<float>(dx), static_cast<float>(dy));
 
@@ -175,14 +190,14 @@ void InspectionOrchestrator::onRecognized(RecognizedEvent& ev) {
                                            static_cast<int>(st->judged),
                                            static_cast<int>(st->route.pointTotal), r, nowMs,
                                            imgB64);
-            Message ev;
-            ev.type = MsgType::EVENT;
-            ev.origin = ProtocolId::MQTT;
-            ev.payload.topic = topics::kEvtInspectionReport;
-            ev.payload.json = rep;
-            ev.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
-            ev.egressToken = reportToken_;
-            if (bus_) bus_->publish(ev);
+            Message repMsg;
+            repMsg.type = MsgType::EVENT;
+            repMsg.origin = ProtocolId::MQTT;
+            repMsg.payload.topic = topics::kEvtInspectionReport;
+            repMsg.payload.json = rep;
+            repMsg.egressUrl   = st->route.alarmUpload;   // ★ 永耀报告必须 POST 到这里, 不能当 MQTT 发
+            repMsg.egressToken = reportToken_;
+            if (bus_) bus_->publish(repMsg);
             logx::info("", "[preset %d/bus %d] judged: %s conf=%.2f -> reported (%zu/%zu) img=%zuB",
                        sn, bus, r.alarmType.c_str(), static_cast<double>(r.confidence),
                        st->judged, st->route.pointTotal, imgB64.size());
@@ -227,8 +242,8 @@ bool prepareFrameUpload(FrameBlockPool* pool, const FrameHandle& fh, int channel
     char ts[32] = {0};
     std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
 
-    req.jpeg        = static_cast<const std::uint8_t*>(p);
-    req.len         = fm.bytesUsed;
+    // JPEG 复制到请求自有内存：异步 worker 不再借用帧池句柄，调用方随后可立即 releaseFrame。
+    req.setJpegCopy(static_cast<const std::uint8_t*>(p), fm.bytesUsed);
     req.channel     = std::to_string(channel);
     req.presetSn    = presetSn;
     req.captureTime = ts;
@@ -236,8 +251,8 @@ bool prepareFrameUpload(FrameBlockPool* pool, const FrameHandle& fh, int channel
 }
 } // namespace
 
-// 上传整帧 JPEG 到巡检图片归档(inspection/upload)：图片走 multipart 的 image 字段。
-//   失败只记日志：传图是旁路，不该把一次成功的巡检变成失败。
+// 上传整帧 JPEG 到巡检图片归档(inspection/upload)：只做“入队 + 字节拷贝”，网络在 worker。
+//   返回是否成功入队（不再代表 HTTP 已成功）；真正成功/失败由 worker 日志与计数表达。
 bool InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
                                                  const std::string& url) {
     if (!uploader_ || url.empty()) return false;         // 没有出口就不发
@@ -245,15 +260,16 @@ bool InspectionOrchestrator::uploadSnapshotFrame(const FrameHandle& fh, int chan
     if (!prepareFrameUpload(framePool_, fh, channel, presetSn, req)) return false;
     req.url  = url;
     req.kind = ImageUploadKind::INSPECTION;
-    const int code = uploader_->upload(req);
-    if (code >= 200 && code < 300) {
-        logx::info("", "[preset %d] snapshot uploaded (ch=%d, %zu bytes) http=%d",
-                   presetSn, channel, req.len, code);
-        return true;
+    const std::size_t bytes = req.len;
+    const bool queued = enqueueImageUpload(std::move(req));
+    if (queued) {
+        logx::info("", "[preset %d] snapshot upload queued (ch=%d, %zu bytes)",
+                   presetSn, channel, bytes);
+    } else {
+        logx::warn("", "[preset %d] snapshot upload not queued (ch=%d, %zu bytes)",
+                   presetSn, channel, bytes);
     }
-    logx::warn("", "[preset %d] snapshot upload FAILED http=%d (ch=%d, %zu bytes)",
-               presetSn, code, channel, req.len);
-    return false;
+    return queued;
 }
 
 // 静默检测结果上传(silent/upload)：置信度 >= 低阈值的检出结果传给我们自己的检测服务。
@@ -268,13 +284,10 @@ void InspectionOrchestrator::uploadSilentResult(const FrameHandle& fh, int chann
     req.kind       = ImageUploadKind::SILENT;
     req.resultText = resultText;
     req.confidence = static_cast<double>(confidence);
-    const int code = uploader_->upload(req);
-    if (code >= 200 && code < 300) {
-        logx::info("", "[preset %d] silent uploaded (ch=%d, conf=%.2f, %zu bytes) http=%d",
-                   presetSn, channel, static_cast<double>(confidence), req.len, code);
-    } else {
-        logx::warn("", "[preset %d] silent upload FAILED http=%d (ch=%d, conf=%.2f, %zu bytes)",
-                   presetSn, code, channel, static_cast<double>(confidence), req.len);
+    const std::size_t bytes = req.len;
+    if (!enqueueImageUpload(std::move(req))) {
+        logx::warn("", "[preset %d] silent upload not queued (ch=%d, conf=%.2f, %zu bytes)",
+                   presetSn, channel, static_cast<double>(confidence), bytes);
     }
 }
 
@@ -296,10 +309,10 @@ void InspectionOrchestrator::emitSnapshotPoint(RouteContext& st, int sn,
     //   这条线本来就没有结论可报, 硬发一条 alarm_type=Snapshot 只会让平台当成未知类型。
     if (st.route.captureOnly) {
         if (uploaded) {
-            logx::info("", "[preset %d] snapshot -> uploaded (%zu/%zu)",
+            logx::info("", "[preset %d] snapshot -> upload queued (%zu/%zu)",
                        sn, st.judged, st.route.pointTotal);
         } else {
-            logx::warn("", "[preset %d] snapshot -> captured, upload skipped/failed (%zu/%zu)",
+            logx::warn("", "[preset %d] snapshot -> captured, upload skipped/rejected (%zu/%zu)",
                        sn, st.judged, st.route.pointTotal);
         }
         return;

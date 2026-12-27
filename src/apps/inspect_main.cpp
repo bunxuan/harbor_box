@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
     apps::AssemblyOptions opt;
     opt.configPath = configPath;
     opt.wantRknn   = true;
+    opt.dryRun     = dryRun;
     opt.deviceName = "production-nvr";
 
     apps::InspectionAssembly a;
@@ -125,7 +126,9 @@ int main(int argc, char** argv) {
     AuthService auth;
     auth.allowConnection(99);               // 永耀平台长连接不带 JWT
     PresentationLayer layer;
-    layer.init(cfg.configJson, &bus, &auth);
+    // 一次性 task 模式不配置 MQTT，避免配置了有效 broker 时误接收线上命令；
+    //   --mqtt 常驻模式才装载 MQTT 配置并连接。egress HTTP 出站两种模式都启动。
+    layer.init(mqttMode ? cfg.configJson : JsonPtr{}, &bus, &auth);
     layer.setReportToken(cfg.token);
     // 下行只一套协议(2026-12 现场新格式)，YongYaoCodec 由 PresentationLayer 内置持有
     layer.trustInbound(cfg.mqttTopic);
@@ -146,6 +149,7 @@ int main(int argc, char** argv) {
 
     // —— 7) 任务解码（--task 模式先跑一单；--mqtt 模式等 broker 下发） ——
     int expected = 0;
+    bool snapshotTask = false;
     Message cmd;
     if (!taskPath.empty()) {
         const std::string taskText = readText(taskPath, err);
@@ -157,10 +161,18 @@ int main(int argc, char** argv) {
         raw.data.assign(taskText.begin(), taskText.end());
         JsonPtr direct = Json::parse(taskText);
         if (direct && direct->isObject() && direct->has("tasks")) {
-            // 也接受已经归一好的 cmd/inspection JSON，现场排障时不用再包一层 event。
+            // 也接受已经归一好的 cmd/inspection 或 cmd/snapshot JSON，现场排障时不用再包一层 event。
             cmd.type = MsgType::COMMAND;
-            cmd.payload.topic = topics::kCmdInspection;
             cmd.payload.json = direct;
+            const std::string ev = (*direct)["event"].asString("");
+            bool snap = (ev == "/snapshot_task_config");
+            Json& tasks = (*direct)["tasks"];
+            if (!snap && tasks.isArray() && tasks.size() > 0) {
+                Json& t0 = tasks[0];
+                // 归一 snapshot task: taskName/cameraSipId/cameraChannel/uploadUrl，没有 presets/alarmUpload。
+                snap = t0.has("uploadUrl") && !t0.has("alarmUpload") && !t0.has("presets");
+            }
+            cmd.payload.topic = snap ? topics::kCmdSnapshot : topics::kCmdInspection;
         } else {
             YongYaoCodec codec;
             codec.feed(raw);
@@ -169,19 +181,28 @@ int main(int argc, char** argv) {
                 return 5;
             }
         }
-        Json& tasks = (*cmd.payload.json)["tasks"];
-        for (std::size_t i = 0; i < tasks.size(); ++i) {
-            // 任务里没带 alarm_upload 时回落到 config.json 的 notify_url
-            if (tasks[i]["alarmUpload"].asString("").empty() && !cfg.notifyUrl.empty()) {
-                tasks[i]["alarmUpload"] = Json(cfg.notifyUrl);
-            }
-        }
-        for (std::size_t i = 0; i < tasks.size(); ++i) {
-            expected += static_cast<int>(tasks[i]["presets"].size());
-        }
-        if (expected <= 0) {
-            logx::warn("", "[inspect] task has no presets\n");
+        if (!cmd.payload.json) {
+            logx::warn("", "[inspect] task has no JSON payload\n");
             return 5;
+        }
+        snapshotTask = (cmd.payload.topic == topics::kCmdSnapshot);
+        Json& tasks = (*cmd.payload.json)["tasks"];
+        if (!snapshotTask) {
+            for (std::size_t i = 0; i < tasks.size(); ++i) {
+                // 任务里没带 alarm_upload 时回落到 config.json 的 notify_url
+                if (tasks[i]["alarmUpload"].asString("").empty() && !cfg.notifyUrl.empty()) {
+                    tasks[i]["alarmUpload"] = Json(cfg.notifyUrl);
+                }
+            }
+            for (std::size_t i = 0; i < tasks.size(); ++i) {
+                expected += static_cast<int>(tasks[i]["presets"].size());
+            }
+            if (expected <= 0) {
+                logx::warn("", "[inspect] inspection task has no presets\n");
+                return 5;
+            }
+        } else {
+            logx::info("", "[inspect] snapshot task: capture all calibrated presets of mapped cameras\n");
         }
     }
 
@@ -191,6 +212,7 @@ int main(int argc, char** argv) {
     layer.start();
     if (cmd.payload.json) bus.publish(cmd);
 
+    bool timedOut = false;
     if (mqttMode) {
         // 常驻: MQTT 收包 -> L1 解码 -> bus -> Orchestrator, 每次任务异步跑, 不占网络线程。
         logx::info("", "[inspect] mqtt mode: topic=%s, waiting for task (Ctrl-C to quit)\n",
@@ -198,31 +220,89 @@ int main(int argc, char** argv) {
         if (cmd.payload.json) logx::info("", "[inspect] preloaded task=%s published\n", taskPath.c_str());
         while (!gStop.load()) std::this_thread::sleep_for(200ms);
     } else {
-        const int waitMs = std::min(290000, expected * (a.hik.dwellMs + 5000) + 10000);
-        logx::info("", "[inspect] task=%s presets=%d wait<=%dms...\n",
-                    taskPath.c_str(), expected, waitMs);
-        for (int i = 0; i < waitMs / 100; ++i) {
-            if (orch.phase() == InspPhase::DONE) break;
+        // 不再硬封顶 290s：总预算按物理预置位估算（含驻留/抓图重试/推理），另加无进展看门狗；
+        //   snapshot 无 presets 清单，按长时间总兜底 + 无进展超时收口。
+        const std::int64_t dwellMs = std::max(0, a.hik.dwellMs);
+        const std::int64_t retries = std::max(1, a.hik.maxRetries);
+        const std::int64_t perPresetMs = dwellMs + retries * 12000 + 15000; // goto/dwell + 抓图重试 + ECC/推理余量
+        const std::int64_t totalBudgetMs = snapshotTask
+            ? 2LL * 60 * 60 * 1000                            // snapshot: 2h 总兜底
+            : std::max<std::int64_t>(60000,
+                  static_cast<std::int64_t>(std::max(1, expected)) * perPresetMs + 30000);
+        const std::int64_t idleBudgetMs = std::max<std::int64_t>(60000,
+            dwellMs * 3 + retries * 12000 + 60000);
+        const auto startedAt = std::chrono::steady_clock::now();
+        const auto totalDeadline = startedAt + std::chrono::milliseconds(totalBudgetMs);
+        auto idleDeadline = startedAt + std::chrono::milliseconds(idleBudgetMs);
+        auto sameProgress = [](const InspectionProgress& x, const InspectionProgress& y) {
+            return x.phase == y.phase && x.total == y.total && x.judged == y.judged &&
+                   x.skipped == y.skipped && x.processed == y.processed &&
+                   x.reports == y.reports && x.aborted == y.aborted;
+        };
+        InspectionProgress prev = orch.progress();
+        logx::info("", "[inspect] task=%s snapshot=%d presets=%d total_budget=%lldms idle_budget=%lldms...\n",
+                   taskPath.c_str(), snapshotTask ? 1 : 0, expected,
+                   static_cast<long long>(totalBudgetMs), static_cast<long long>(idleBudgetMs));
+        for (;;) {
+            const InspectionProgress p = orch.progress();
+            if (p.phase == InspPhase::DONE) break;
+            const auto now = std::chrono::steady_clock::now();
+            if (!sameProgress(p, prev)) {
+                prev = p;
+                idleDeadline = now + std::chrono::milliseconds(idleBudgetMs);
+            }
+            if (now >= totalDeadline || now >= idleDeadline) {
+                timedOut = true;
+                logx::warn("", "[inspect] wait timeout (%s), phase=%d processed=%zu skipped=%zu\n",
+                           (now >= totalDeadline) ? "total budget" : "no progress",
+                           static_cast<int>(p.phase), p.processed, p.skipped);
+                break;
+            }
             std::this_thread::sleep_for(100ms);
         }
-        if (orch.phase() != InspPhase::DONE) {
-            logx::info("", "[inspect] wait timeout, phase=%d\n", static_cast<int>(orch.phase()));
+        const InspectionProgress p = orch.progress();
+        if (p.phase == InspPhase::DONE) {
+            // 正常完成后给异步图片上传旁路一点时间排空；超时则停机时取消剩余项。
+            if (!orch.waitUploadsIdle(5000)) {
+                logx::warn("", "[inspect] image upload still busy before shutdown: queued=%zu bytes=%zu\n",
+                           orch.uploadQueuedCount(), orch.uploadQueuedBytes());
+            }
         }
     }
 
-    logx::info("", "[inspect] phase=%d processed=%zu reports=%zu aborted=%zu\n",
-                static_cast<int>(orch.phase()), orch.processedCount(),
-                orch.reportCount(), orch.abortedCount());
+    const InspectionProgress finalP = orch.progress();
+    logx::info("", "[inspect] phase=%d total=%zu processed=%zu skipped=%zu reports=%zu aborted=%zu\n",
+                static_cast<int>(finalP.phase), finalP.total, finalP.processed,
+                finalP.skipped, finalP.reports, finalP.aborted);
+    logx::info("", "[inspect] uploads queued/ok/failed/dropped=%zu/%zu/%zu/%zu\n",
+                orch.uploadQueuedCount(), orch.uploadSuccessCount(),
+                orch.uploadFailureCount(), orch.uploadDroppedCount());
+    int exitCode = 0;
+    if (!mqttMode) {
+        // 成功判据：正常终态、确实完成过判定/截图，且无失败跳过/中止；超时或空跑均视为失败。
+        if (timedOut || finalP.phase != InspPhase::DONE || finalP.processed == 0 ||
+            finalP.skipped > 0 || finalP.aborted > 0) {
+            exitCode = 6;
+        }
+    }
+
+    // 关闭顺序：先停入站(MQTT)，保留 egress 排空最终报告；再取消当前任务并停生产事件的单元，
+    //   最后停编排者/排空 egress/停设备；避免先停 egress 导致最终报告发不出。
+    layer.stopInbound();
+    orch.requestStop();
+    for (auto& c : a.caps) c->stop();
+    a.inf->stop();
+    orch.stop();
+    layer.stop();
+    devices.stopAll();
     if (dryRun) {
         logx::info("", "[inspect] dry-run HTTP post count=%zu last_url=%s\n",
                     recordingHttp.postCount(),
                     recordingHttp.lastUrl.empty() ? "-" : recordingHttp.lastUrl.c_str());
+        if (auto* rec = dynamic_cast<RecordingImageUploader*>(a.uploader.get())) {
+            logx::info("", "[inspect] dry-run image uploads count=%zu last_url=%s\n",
+                       rec->count, rec->lastUrl.empty() ? "-" : rec->lastUrl.c_str());
+        }
     }
-
-    layer.stop();
-    orch.stop();
-    for (auto& c : a.caps) c->stop();
-    a.inf->stop();
-    devices.stopAll();
-    return orch.reportCount() > 0 ? 0 : 6;
+    return exitCode;
 }

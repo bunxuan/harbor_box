@@ -147,7 +147,8 @@ std::string InspectionOrchestrator::standardImageOf(
 // 该位下要判的点：标定里 "通道+设备预置位" 命中、且 type 落在 algo 掩码内的那些
 std::vector<InspectionPoint> InspectionOrchestrator::pointsOfPreset(
         int localChannel, int sn, unsigned mask, const std::string& presetName,
-        const std::unordered_map<std::string, YyCalibration>& cals) {
+        const std::unordered_map<std::string, YyCalibration>& cals,
+        unsigned supportedTypes) {
     std::vector<InspectionPoint> pts;
 
     // 平台下发 Snapshot 时不会混别的 algo；但 kAlgoAll 的掩码也包含 bit30，
@@ -171,6 +172,12 @@ std::vector<InspectionPoint> InspectionOrchestrator::pointsOfPreset(
         const int csn = (c.presetSn > 0) ? c.presetSn : c.busId;
         if (csn != sn) continue;
         if (!(bizMask & (1u << c.type))) continue;       // algo 之外的点不判(省一次无效上报)
+        if (!(supportedTypes & (1u << c.type))) {        // 当前推理实现无此类型能力: 不产生“未检出”假结论
+            logx::warn("orchestrator",
+                       "preset %d bus %d: type %d has no inference support (supported=%s) -> skipped",
+                       sn, c.busId, c.type, InspectionJudge::maskToString(supportedTypes).c_str());
+            continue;
+        }
         InspectionPoint pt;
         pt.busId = c.busId;
         pt.name  = presetName;
@@ -228,7 +235,8 @@ InspectionOrchestrator::buildRoute(const InspectionTaskSpec& t) {
         // 转台只看平台给的 preset_id: 设备预置位号就是它, 不经 busId 反查标定
         const int sn = pref.presetSn;
         std::vector<InspectionPoint> pts = pointsOfPreset(r.localChannel, sn, mask,
-                                                          pref.presetName, calibrations_);
+                                                          pref.presetName, calibrations_,
+                                                          supportedTypes_);
         if (pts.empty()) {
             logx::warn("orchestrator", "preset %d: 标定里没有 algo[%s] 对应的点 -> 跳过",
                        sn, InspectionJudge::maskToString(mask).c_str());

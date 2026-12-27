@@ -13,7 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "iotbox/core/common.h"   // Message（IReportEgress 参数）
 
@@ -22,6 +24,9 @@ namespace iotbox {
 enum class ImageUploadKind { INSPECTION, SILENT };
 
 struct ImageUploadRequest {
+    // 异步上传必须拥有自己的字节：帧句柄会被尽快归还帧池，不能留下悬空裸指针。
+    //   ownedJpeg 持有拷贝；jpeg/len 是给同步实现(curl curl -F)的只读视图。
+    std::shared_ptr<const std::vector<std::uint8_t>> ownedJpeg;
     const std::uint8_t* jpeg = nullptr;     // 整帧 JPEG 原始字节
     std::size_t         len  = 0;
     std::string         channel;            // 通道号
@@ -31,6 +36,21 @@ struct ImageUploadRequest {
     ImageUploadKind     kind = ImageUploadKind::INSPECTION;
     std::string         resultText;         // SILENT 必填：服务端不接受空串
     double              confidence = 0.0;   // SILENT 可选
+
+    // 拷贝一段 JPEG 到请求自有内存，并把 jpeg/len 指向该副本。
+    void setJpegCopy(const std::uint8_t* data, std::size_t n) {
+        auto copy = std::make_shared<std::vector<std::uint8_t>>();
+        if (data && n > 0) copy->assign(data, data + n);
+        jpeg      = copy->empty() ? nullptr : copy->data();
+        len       = copy->size();
+        ownedJpeg = std::move(copy);
+    }
+    // 调用方保证生命周期时直接引用（同步旧路径/测试用）。
+    void setJpegRef(const std::uint8_t* data, std::size_t n) {
+        ownedJpeg.reset();
+        jpeg = data;
+        len  = n;
+    }
 };
 
 class IImageUploader {

@@ -265,16 +265,38 @@ bool RknnInspector::load(const RknnInspectorConfig& cfg, std::string& err) {
     return true;
 }
 
-void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& frame,
-                              FrameBlockPool& pool, std::vector<YyRecognition>& out) {
+unsigned RknnInspector::supportedTypeMask() const {
+    unsigned mask = 0;
+    if (impl_->meter.loaded()) {
+        mask |= (1u << 2) | (1u << 3);          // 开关 / 按钮灯：meter 模型
+        if (impl_->pointer.loaded()) mask |= 1u << 1;   // 仪表读数还需要指针分割模型
+    }
+    if (impl_->boxLoaded)   mask |= 1u << 4;    // 箱门
+    if (impl_->glassLoaded) mask |= 1u << 5;    // 门窗破碎
+    // type 6..9 目前没有对应模型，明确不宣称支持，route 展开时会过滤掉这些标定点。
+    return mask;
+}
+
+InferenceResult RknnInspector::recognize(int channel, int presetSn, const FrameHandle& frame,
+                                         FrameBlockPool& pool) {
     (void)channel;
     (void)presetSn;
-    out.clear();
+    InferenceResult res;
     cv::Mat bgr;
     if (!decodeFrame(frame, pool, bgr)) {
         logx::warn("", "[rknn] decode frame failed\n");
-        return;
+        res.status = InferenceStatus::DecodeFailed;   // failedTypeMask=0: 整帧不可用
+        return res;
     }
+    if (!impl_->meter.loaded()) {
+        logx::warn("", "[rknn] meter model not loaded\n");
+        res.status = InferenceStatus::ModelUnavailable;
+        return res;
+    }
+    // 缺模型属于能力/执行失败：即使本帧恰好没有目标框，也不能让对应类型被当成“未检出”。
+    if (!impl_->pointer.loaded()) res.failedTypeMask |= 1u << 1;
+    if (!impl_->boxLoaded)   res.failedTypeMask |= 1u << 4;
+    if (!impl_->glassLoaded) res.failedTypeMask |= 1u << 5;
 
     // 1) 仪表/按钮/压板：灰度三通道 1280
     cv::Mat gray, gray3, meterIn;
@@ -285,7 +307,8 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
     std::vector<RawOutput> meterOut;
     if (!impl_->meter.run(meterIn, meterOut)) {
         logx::warn("", "[rknn] meter inference failed\n");
-        return;
+        res.status = InferenceStatus::ExecutionFailed;
+        return res;
     }
     std::vector<DetBox> dets;
     decodeDetect(meterOut, impl_->cfg.meterInput, impl_->cfg.objThreshold, impl_->cfg.nmsThreshold, dets);
@@ -298,6 +321,7 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
     }
     const float sx = static_cast<float>(bgr.cols) / static_cast<float>(impl_->cfg.meterInput);
     const float sy = static_cast<float>(bgr.rows) / static_cast<float>(impl_->cfg.meterInput);
+    bool pointerFailed = false;
     for (const DetBox& d : dets) {
         if (d.cls < 0 || d.cls >= static_cast<int>(kMeterLabels.size())) continue;
         YyRecognition r;
@@ -306,58 +330,79 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
         r.x1 = d.x1 * sx; r.y1 = d.y1 * sy;
         r.x2 = d.x2 * sx; r.y2 = d.y2 * sy;
         r.angle = 0.f;
-        if (r.cls == "YiBiao" && impl_->pointer.loaded()) {
-            // 与 Python 版一样：在 1280 输入域裁 YiBiao，再送入指针分割模型
-            const int ex = 10;
-            int x1 = std::max(0, static_cast<int>(d.x1) - ex);
-            int y1 = std::max(0, static_cast<int>(d.y1) - ex);
-            int x2 = std::min(impl_->cfg.meterInput, static_cast<int>(d.x2) + ex);
-            int y2 = std::min(impl_->cfg.meterInput, static_cast<int>(d.y2) + ex);
-            if (x2 > x1 && y2 > y1) {
-                cv::Mat cropIn;
-                // 先按 Python read_angle 做 4 点透视拉正；取不到 4 角点就退回直接缩放
-                const bool warped =
-                    warpMeterRoi(meterIn, x1, y1, x2, y2, impl_->cfg.meterInput, cropIn);
-                if (!warped) {
-                    const cv::Mat crop = meterIn(cv::Rect(x1, y1, x2 - x1, y2 - y1));
-                    cv::resize(crop, cropIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+        r.angleValid = true;
+        if (r.cls == "YiBiao") {
+            r.angleValid = false;
+            if (!impl_->pointer.loaded()) {
+                // 指针模型缺失：不能把 0 度当作有效读数；标记 type1 受影响，交给判定侧跳过。
+                pointerFailed = true;
+            } else {
+                // 与 Python 版一样：在 1280 输入域裁 YiBiao，再送入指针分割模型
+                const int ex = 10;
+                int x1 = std::max(0, static_cast<int>(d.x1) - ex);
+                int y1 = std::max(0, static_cast<int>(d.y1) - ex);
+                int x2 = std::min(impl_->cfg.meterInput, static_cast<int>(d.x2) + ex);
+                int y2 = std::min(impl_->cfg.meterInput, static_cast<int>(d.y2) + ex);
+                bool ran = false;
+                if (x2 > x1 && y2 > y1) {
+                    cv::Mat cropIn;
+                    // 先按 Python read_angle 做 4 点透视拉正；取不到 4 角点就退回直接缩放
+                    const bool warped =
+                        warpMeterRoi(meterIn, x1, y1, x2, y2, impl_->cfg.meterInput, cropIn);
+                    if (!warped) {
+                        const cv::Mat crop = meterIn(cv::Rect(x1, y1, x2 - x1, y2 - y1));
+                        cv::resize(crop, cropIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+                    }
+                    // 现场排障开关: 一眼看出这块表是被拉正了还是退化成缩放
+                    if (std::getenv("IOTBOX_WARP_TRACE")) {
+                        logx::info("meter", "[meter] warp=%d roi=(%d,%d)-(%d,%d) in=%dx%d",
+                                   warped ? 1 : 0, x1, y1, x2, y2, cropIn.cols, cropIn.rows);
+                    }
+                    // Python 送指针模型前转灰度 3 通道（表盘指针不吃颜色）
+                    cv::cvtColor(cropIn, cropIn, cv::COLOR_BGR2GRAY);
+                    cv::cvtColor(cropIn, cropIn, cv::COLOR_GRAY2BGR);
+                    std::vector<RawOutput> segOut;
+                    if (impl_->pointer.run(cropIn, segOut)) {
+                        ran = true;
+                        std::vector<DetBox> segBoxes;
+                        std::vector<cv::Mat> masks;
+                        decodeSeg(segOut, impl_->cfg.meterInput, impl_->cfg.objThreshold,
+                                  impl_->cfg.nmsThreshold, segBoxes, masks);
+                        if (!masks.empty()) {
+                            r.angle = angleFromMask(masks.front());
+                            r.angleValid = true;
+                        }
+                    }
                 }
-                // 现场排障开关: 一眼看出这块表是被拉正了还是退化成缩放
-                if (std::getenv("IOTBOX_WARP_TRACE")) {
-                    logx::info("meter", "[meter] warp=%d roi=(%d,%d)-(%d,%d) in=%dx%d",
-                               warped ? 1 : 0, x1, y1, x2, y2, cropIn.cols, cropIn.rows);
-                }
-                // Python 送指针模型前转灰度 3 通道（表盘指针不吃颜色）
-                cv::cvtColor(cropIn, cropIn, cv::COLOR_BGR2GRAY);
-                cv::cvtColor(cropIn, cropIn, cv::COLOR_GRAY2BGR);
-                std::vector<RawOutput> segOut;
-                if (impl_->pointer.run(cropIn, segOut)) {
-                    std::vector<DetBox> segBoxes;
-                    std::vector<cv::Mat> masks;
-                    decodeSeg(segOut, impl_->cfg.meterInput, impl_->cfg.objThreshold,
-                              impl_->cfg.nmsThreshold, segBoxes, masks);
-                    if (!masks.empty()) r.angle = angleFromMask(masks.front());
+                if (!ran || !r.angleValid) {
+                    logx::warn("", "[rknn] pointer inference failed for YiBiao\n");
+                    pointerFailed = true;
                 }
             }
         }
-        out.push_back(r);
+        res.recs.push_back(r);
     }
+    if (pointerFailed) res.failedTypeMask |= 1u << 1;
 
     // 2) 箱门/玻璃：640 彩色检测（模型存在才跑）
     if (impl_->boxLoaded || impl_->glassLoaded) {
         cv::Mat small;
         cv::resize(bgr, small, cv::Size(impl_->cfg.boxInput, impl_->cfg.boxInput));
-        struct Extra { Model* m; const char* label; };
+        struct Extra { Model* m; const char* label; int type; };
         Extra extras[] = {
-            {&impl_->box, "box_open"},
-            {&impl_->glass, "broken"}
+            {&impl_->box, "box_open", 4},
+            {&impl_->glass, "broken", 5}
         };
         const float ex = static_cast<float>(bgr.cols) / static_cast<float>(impl_->cfg.boxInput);
         const float ey = static_cast<float>(bgr.rows) / static_cast<float>(impl_->cfg.boxInput);
         for (const Extra& e : extras) {
             if (!e.m->loaded()) continue;
             std::vector<RawOutput> o;
-            if (!e.m->run(small, o)) continue;
+            if (!e.m->run(small, o)) {
+                logx::warn("", "[rknn] %s model inference failed\n", e.label);
+                res.failedTypeMask |= 1u << e.type;
+                continue;
+            }
             std::vector<DetBox> d;
             decodeDetect(o, impl_->cfg.boxInput, impl_->cfg.objThreshold, impl_->cfg.nmsThreshold, d);
             for (const DetBox& b : d) {
@@ -366,10 +411,13 @@ void RknnInspector::recognize(int channel, int presetSn, const FrameHandle& fram
                 r.score = b.score;
                 r.x1 = b.x1 * ex; r.y1 = b.y1 * ey;
                 r.x2 = b.x2 * ex; r.y2 = b.y2 * ey;
-                out.push_back(r);
+                res.recs.push_back(r);
             }
         }
     }
+    res.status = (res.failedTypeMask == 0) ? InferenceStatus::Success
+                                           : InferenceStatus::PartialFailure;
+    return res;
 }
 
 } // namespace iotbox

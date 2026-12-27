@@ -105,6 +105,8 @@ struct RecognizedEvent {
     int         presetSn = 0;
     float       dx = 0.f, dy = 0.f;
     FrameHandle frame;
+    InferenceStatus status = InferenceStatus::Success;
+    unsigned    failedTypeMask = 0;  // bit n = 标定 type n；status!=Success 且为 0 表示整帧不可用
     std::vector<YyRecognition> recs;
 };
 
@@ -114,6 +116,8 @@ struct RecognizedEvent {
 struct CommandMsg {
     std::string topic;
     JsonPtr     json;
+    // 提交顺序号: 供 requestStop 做“停止屏障”，拒绝已入队但尚未执行的旧开始命令。
+    std::uint64_t submitSeq = 0;
 };
 using OrchMessage = std::variant<CommandMsg, CapturedEvent, RecognizedEvent>;
 

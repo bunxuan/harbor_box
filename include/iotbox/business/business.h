@@ -12,11 +12,16 @@
 #define IOTBOX_BUSINESS_H
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -65,6 +70,17 @@ struct InspectionTask {
 // 巡检执行的阶段(编排状态机的状态)
 enum class InspPhase { IDLE, MOVING, CAPTURING, DETECTING, DONE };
 
+// 一致进度快照：主线程/入口用它判断进度与等待超时，不再分别多次加锁读散字段。
+struct InspectionProgress {
+    InspPhase   phase = InspPhase::IDLE;
+    std::size_t total = 0;       // 当前批次业务点总数
+    std::size_t judged = 0;      // 当前批次已判/已截图点数
+    std::size_t skipped = 0;     // 当前批次采图失败/推理失败/队列拒绝跳过点数
+    std::size_t processed = 0;   // 累计已处理点数
+    std::size_t reports = 0;     // 累计平台报告数
+    std::size_t aborted = 0;     // 累计中止点数
+};
+
 // 前向声明: InspectionOrchestrator 用指针持有控制服务/永耀单元, 而它们在文件后半才定义。
 // 不加这一行, GCC 会把它们当成未声明类型(int*)。
 class DeviceControlService;
@@ -81,8 +97,12 @@ class IClarityEstimator;
 // ————————————————————————————————————————————————
 class InspectionOrchestrator final : public TypedUnitBase<OrchMessage> {
 public:
+    InspectionOrchestrator();
+    ~InspectionOrchestrator() override;
     UnitId id() const { return id_; }
     void   init(RuntimeManager& rt);                      // 建输入队列(丢弃识别事件时归还帧)
+    void   start();                                       // 起收件箱线程 + 异步图片上传线程
+    void   stop();                                        // 停止并排空收件箱/上传线程
     void   handleNow(OrchMessage& m);                     // 总线命令 / 采图回流 / 识别回流
     void   submit(const Message& m);                      // 总线订阅适配: Message -> CommandMsg 入队
 
@@ -106,6 +126,9 @@ public:
     void setChannelMap(const std::string& businessChannel, int localChannel);  // camera.json 映射
     void setReportToken(const std::string& t) { reportToken_ = t; }
     void setImageEncoder(IReportImageEncoder* e) { imageEncoder_ = e; }        // 报告配图(可空)
+    // 当前推理实现支持的标定类型位(bit n = type n)；默认全支持，装配根接 inspector 能力后覆盖。
+    void setSupportedTypes(unsigned mask) { supportedTypes_ = mask; }
+    unsigned supportedTypes() const { return supportedTypes_; }
     // Snapshot 抓图上传(可空: 空则只出报告不传图)
     void setImageUploader(IImageUploader* u) { uploader_ = u; }
     // 两个上传口的默认地址(config.json)；任务里的 upload_url 优先
@@ -121,13 +144,28 @@ public:
     }
     void requestStop();                                   // cmd/inspection-stop 直通置位(低延迟)
     // 主线程/外部会轮询状态；与编排线程写入共用 mtx_，避免 C++ 数据竞争。
+    InspectionProgress progress() const;
     std::size_t reportCount()    const { std::lock_guard<std::recursive_mutex> g(mtx_); return reportCount_; }
     std::size_t processedCount() const { std::lock_guard<std::recursive_mutex> g(mtx_); return processedCount_; }
     std::size_t abortedCount()   const { std::lock_guard<std::recursive_mutex> g(mtx_); return abortedCount_; }
-
     InspPhase phase() const { std::lock_guard<std::recursive_mutex> g(mtx_); return phase_; }
+
+    // 队列拒绝/丢弃事件时的收口入口：单元在 post 失败时调用；编排者输入队列的
+    //   discard hook 在 DISCARD_OLDEST 淘汰旧事件时调用。避免 route 永远等不到 judged/skipped。
+    void onCapturedDropped(const std::string& routeId, int presetSn);
+    void onRecognizedDropped(const std::string& routeId, int presetSn);
+    void onRouteDropped(const std::string& routeId);
+
+    // 异步图片上传观测
+    std::size_t uploadQueuedCount()   const { return uploadQueued_.load(); }
+    std::size_t uploadSuccessCount()  const { return uploadOk_.load(); }
+    std::size_t uploadFailureCount()  const { return uploadFailed_.load(); }
+    std::size_t uploadDroppedCount()  const { return uploadDropped_.load(); }
+    std::size_t uploadQueuedBytes()   const { std::lock_guard<std::mutex> g(uploadMtx_); return uploadBytes_; }
+    bool waitUploadsIdle(int timeoutMs);                  // 等队列清空且无在途上传（超时返回 false）
 private:
     struct ChannelRoute;                                   // 前向声明(方法签名先引用)
+    struct RouteContext;
 
     // —— 巡检任务: Route 驱动(一次投整条路线, 采图单元按 waypoint 顺序执行) ——
     //   采图不再"一步一乒乓": 编排者投一条路线即返回, 事件只用于判定/计数/上报。
@@ -136,7 +174,14 @@ private:
     void onCaptured(CapturedEvent& ev);                   // 收到帧 -> 投推理; 失败则计 skipped
     void onRecognized(RecognizedEvent& ev);               // 收到识别 -> 判定 -> 上报 -> 计数
     void markDone(const std::string& routeId);            // 该 route 的 judged+skipped 到齐?
-    void abortRoutes();                                   // 停止: 通知各采图单元在 waypoint 边界退出
+    void abortRoutes();                                   // 停止/换批: 递增 monotonic epoch 并清路线
+    void requestStopUpTo(std::uint64_t seq);              // 停止屏障: 忽略 <= seq 的未执行开始命令
+    void skipPresetLocked(RouteContext* st, int presetSn, const char* reason);
+    void drainInputQueue();                               // 停机后清收件箱并归还残留帧
+    void startUploadWorker();
+    void stopUploadWorker();
+    void uploadLoop();
+    bool enqueueImageUpload(ImageUploadRequest&& req);
 
     // —— 任务状态(固化快照, 运行期不再读 payload) ——
     // 两级结构: 物理预置位(要转台/抓图/ECC/推理各一次) -> 其下的业务算法点(逐点判定+上报)。
@@ -191,13 +236,16 @@ private:
                                        const std::string& root);
     static std::vector<InspectionPoint> pointsOfPreset(int localChannel, int sn, unsigned mask,
                                                        const std::string& presetName,
-                                                       const std::unordered_map<std::string, YyCalibration>& cals);
+                                                       const std::unordered_map<std::string, YyCalibration>& cals,
+                                                       unsigned supportedTypes = 0xFFFFFFFFu);
 
     std::vector<RouteContext>  routes_;     // 当前一批(一条命令可含多通道)
     std::string                batchId_;    // 当前任务号
     std::uint32_t              epoch_ = 0;  // 任务代数: 采图单元据此丢弃队列里的旧 Route
     bool                       running_ = false;
     mutable std::recursive_mutex mtx_;      // 停止(总线线程)与事件(编排线程)互斥；状态读取也加锁
+    std::atomic<std::uint64_t> submitSeq_{0};    // submit() 单调序号
+    std::atomic<std::uint64_t> stopBarrier_{0};  // stop 之前提交的开始命令不得再执行
 
     // —— 判定与观测 ——
     std::map<int, YyCaptureUnit*> captureUnits_;   // 本地通道 -> 采图单元
@@ -214,9 +262,24 @@ private:
     std::map<std::string, int> channelMap_;                          // 业务通道 -> 本地通道
     std::string                standardRoot_;                        // standardImg 标签根目录
     std::string                reportToken_;                         // 上报 token(任务级缺省)
+    mutable unsigned           supportedTypes_ = 0xFFFFFFFFu;        // bit n = 推理支持的标定 type n
     std::size_t reportCount_    = 0;       // 观测: 已产出报告数
     std::size_t processedCount_ = 0;       // 观测: 已判定预置位数
     std::size_t abortedCount_   = 0;       // 观测: 被停止中止的预置位数
+
+    // —— 异步图片上传：有界队列(条数+总字节) + 单后台 worker；JPEG 归请求自有 ——
+    mutable std::mutex              uploadMtx_;
+    std::condition_variable       uploadCv_;
+    std::deque<ImageUploadRequest> uploadQ_;
+    std::size_t                   uploadBytes_ = 0;
+    bool                          uploadRunning_ = false;
+    bool                          uploadActive_ = false;
+    bool                          uploadStopped_ = false;
+    std::thread                   uploadTh_;
+    std::atomic<std::size_t>      uploadQueued_{0};
+    std::atomic<std::size_t>      uploadOk_{0};
+    std::atomic<std::size_t>      uploadFailed_{0};
+    std::atomic<std::size_t>      uploadDropped_{0};
 
     UnitId        id_ = 0;
     RuntimeManager* rt_ = nullptr;
@@ -267,7 +330,8 @@ public:
                 IOffsetEstimator* offset = nullptr,
                 IClarityEstimator* clarity = nullptr);
     CaptureOutcome capturePreset(int channel, int presetSn,
-                                 const std::string& standardImagePath = std::string());
+                                 const std::string& standardImagePath = std::string(),
+                                 const std::function<bool()>& cancelled = {});
     bool goHome(int channel);
     std::size_t capturedCount() const { return captured_; }
 private:
@@ -286,19 +350,22 @@ private:
 //  输入 RunRequest{epoch, routeId, channel, presets[]}(强类型队列)
 //  -> 逐物理位 goto/驻留/抓图/清晰度重试/ECC -> 每个物理位 post 一条 CapturedEvent 回编排者
 //     (该位下的业务点由编排者逐点判定) -> 跑完回 1 号位。
-//  requestAbort() 由编排者线程直接置位(原子)，本单元在 waypoint 边界退出，不在队列里排队等待。
+//  requestStop/换任务由编排者递增 epoch 并 setEpoch(新值) 完成取消；本单元在 waypoint、
+//  驻留切片、抓图重试边界检查 epoch，并同时检查 running_，不再有 abort 标志与清零竞态。
 // ————————————————————————————————————————————————
 class YyCaptureUnit final : public TypedUnitBase<RunRequest> {
 public:
     UnitId id() const { return id_; }
+    void   init(RuntimeManager& rt);                    // 输入队列丢弃旧 Route 时通知编排者收口
     void   attach(DeviceManager* devices, IDeviceControlService* ctl, DeviceId cameraId,
                   FrameBlockPool* pool, const HikConfig& cfg,
                   InspectionOrchestrator* orch,
                   IOffsetEstimator* offset = nullptr,
                   IClarityEstimator* clarity = nullptr);
     void   handleNow(RunRequest& req) override;         // 一条路线
-    void   requestAbort() { abortReq_.store(true); }    // 最新任务覆盖旧任务 / 停止
+    void   requestAbort() { epoch_.fetch_add(1); }      // 独立取消: 推进代数使当前路线失效
     void   setEpoch(std::uint32_t e) { epoch_.store(e); } // 任务代数: 队列里更老的 Route 直接丢弃
+    void   stop();                                      // 停线程并清空残留 RunRequest（无帧资源）
     std::size_t capturedCount() const { return captured_; }
 private:
     void doRun(const RunRequest& req);                  // 本单元线程内跑完整条路线
@@ -306,7 +373,6 @@ private:
     InspectionOrchestrator* orch_ = nullptr;            // 事件回流目标
     PresetCapturer         capturer_;                   // 时序实现(goto/驻留/清晰度重试)
     FrameBlockPool*        pool_ = nullptr;             // 同 presetSn 多业务点复用时 retain
-    std::atomic<bool>      abortReq_{false};            // 中止请求(跨线程直接置位)
     std::atomic<std::uint32_t> epoch_{0};               // 当前任务代数(旧队列项作废)
     std::size_t            captured_ = 0;               // 观测: 成功采图数
 };
@@ -323,6 +389,7 @@ public:
     void   init(RuntimeManager& rt);                    // 输入队列丢弃钩子: 归还被背压丢掉的帧
     void   attach(FrameBlockPool* pool, IInspector* insp, InspectionOrchestrator* orch);
     void   handleNow(InferRequest& req) override;       // 一次识别请求
+    void   stop();                                      // 停线程并归还队列中残留 InferRequest 的帧
     FrameBlockPool* pool() const { return pool_; }      // 供编排者释放陈旧帧(停止时在途结果)
 private:
     UnitId                 id_ = 0;

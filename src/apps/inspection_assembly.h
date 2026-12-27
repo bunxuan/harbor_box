@@ -35,6 +35,7 @@ struct AssemblyOptions {
     std::uint32_t deviceId = 7001;
     std::string deviceName = "nvr";
     std::string reportToken;         // 空 = 用 cfg.token
+    bool dryRun = false;             // 干跑: 报告/图片上传都走本地记录实现，不发网络
 };
 
 class InspectionAssembly {
@@ -50,7 +51,7 @@ public:
     std::unique_ptr<NvrDevice>             nvrOwned;
     NvrDevice*                             cam = nullptr;
     std::unique_ptr<CurlCliNvrHttpClient>  nvrHttp;
-    std::unique_ptr<CurlCliImageUploader>  uploader;   // Snapshot 抓图上传(未配地址时为空)
+    std::unique_ptr<IImageUploader>        uploader;   // 始终创建：任务级 upload_url 可用；干跑为记录实现
     DeviceManager                          devices;
     DeviceControlService                   control;
     // 运行时/编排

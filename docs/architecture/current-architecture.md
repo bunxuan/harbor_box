@@ -7,7 +7,7 @@
 
 | 层 | 目录 | 职责 | 关键类型 |
 |---|---|---|---|
-| L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | MQTT 入站、连接/主题鉴权、`YongYaoCodec` 归一、`MessageBus`、egress 邮箱与 HTTP 出口 | `PresentationLayer`、`MqttEndpoint`、`YongYaoCodec`、`AuthService`、`MessageBus`、`CurlCliImageUploader` |
+| L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | MQTT 入站、连接/主题鉴权、`YongYaoCodec` 归一、`MessageBus`、egress 邮箱（条数+16MiB 双预算）与 HTTP 出口 | `PresentationLayer`、`MqttEndpoint`、`YongYaoCodec`、`AuthService`、`MessageBus`、`CurlCliImageUploader`、`RecordingImageUploader` |
 | L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告组装 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`InspectionJudge`、`PersonOrchestrator` |
 | L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`RockchipHal` |
 | 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
@@ -42,7 +42,8 @@
 6. 采图结果 `CapturedEvent` 回流编排者：
    - `snapshotOnly` 点：不推理，直接传图（`inspection/upload`），巡检线还会发 `alarm_type="Snapshot"` 的永耀报告；
    - 普通业务点：投 `InferRequest` 给 `YyInferUnit`。
-7. 推理结果 `RecognizedEvent` 回流，按标定 ROI 判定并做双阈值分流（见 `message-flow.md`），发永耀报告或上传 silent 检测服务。
+7. 推理结果 `RecognizedEvent` 回流（带 `InferenceStatus` / `failedTypeMask`），按标定 ROI 判定并做双阈值分流（见 `message-flow.md`），发永耀报告或上传 silent 检测服务。推理失败（解码/模型缺失/执行失败/部分失败）按失败类型计入 skipped，绝不当成“未检出/读数 0”上报；route 展开前还会用 `IInspector::supportedTypeMask()` 过滤当前实现不具备的标定类型。
+8. 图片上传异步化：`uploadSnapshotFrame` / `uploadSilentResult` 只做 JPEG 自有拷贝并入有界队列（64 条 / 16MiB），由编排者上传 worker 调用 `IImageUploader`；停机时取消未发队列项并 join 在途调用。
 8. 一条路线 `judged + skipped == pointTotal` 时收口，全部路线收口后整单 `DONE`。
 
 ### 3.2 图片采集（`cmd/snapshot`）
@@ -59,7 +60,9 @@
 
 ## 5. 入口与构建目标
 
-- 共享装配：`src/apps/inspection_assembly.{h,cpp}`（config / NVR / Runtime / Orchestrator / Inspector / 采图与推理单元）。
+- 共享装配：`src/apps/inspection_assembly.{h,cpp}`（config / NVR / Runtime / Orchestrator / Inspector / 采图与推理单元）。图片上传器始终创建（默认 `CurlCliImageUploader`，`dryRun` 为 `RecordingImageUploader`）；干跑报告走 `RecordingHttpClient`；inspector 的能力位传给 orchestrator。
+- `iotbox_inspect` 一次性模式不装载 MQTT 配置（只有 `--mqtt` 才连接 broker）；`--task` 接受原始事件或已归一 cmd JSON，并识别归一 snapshot（含 `uploadUrl`、无 `presets/alarmUpload`）；等待按预置位预算 + 无进展看门狗，退出码看终态/processed/skipped/aborted，不再看 reportCount。关闭顺序：停入站 → 取消任务并停采图/推理 → 停编排者/上传 worker → 排空 egress → 停设备。
+- `iotbox_replay` 生成的新协议任务带 `algos`：默认每物理预置位一条单预置位任务（只带该位第一个可用业务点类型），`IOTBOX_REPLAY_ALL=1` 每通道一条任务（全部点类型并集）。
 - 可执行目标：`iotbox_inspect`（生产常驻/一次性）、`iotbox_lab`（单通道实验）、`iotbox_shots`（预置位抓图）、`iotbox_config_dump`、`iotbox_replay`、`iotbox_offset_probe`、`iotbox_person_main`、`iotbox_person_probe`、`yongyao_test`。
 - 构建/运行命令见 [运行手册.md](../运行手册.md)，配置键见 [app_config.md](../app_config.md)。
 

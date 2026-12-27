@@ -38,12 +38,42 @@ struct YyCalibration {
     int   localChannel = 0;         // 本地通道（新协议按"预置位+算法"选点时要按通道过滤）
 };
 
-// —— 一次识别输出（对应 Python 版 instrument.predict 的结果）——
+// —— 推理执行状态：失败必须与“正常未检出”分开 ——
+enum class InferenceStatus {
+    Success = 0,          // 模型都跑完（允许没有目标框，即正常未检出）
+    DecodeFailed,         // 帧解码失败，整帧不可用
+    ModelUnavailable,     // 所需模型未加载/未配置
+    ExecutionFailed,      // 模型执行失败
+    PartialFailure        // 部分模型失败；failedTypeMask 标记受影响的标定类型
+};
+
+inline const char* inferenceStatusName(InferenceStatus s) {
+    switch (s) {
+        case InferenceStatus::Success:          return "Success";
+        case InferenceStatus::DecodeFailed:     return "DecodeFailed";
+        case InferenceStatus::ModelUnavailable: return "ModelUnavailable";
+        case InferenceStatus::ExecutionFailed:  return "ExecutionFailed";
+        case InferenceStatus::PartialFailure:   return "PartialFailure";
+    }
+    return "Unknown";
+}
+
+// 一次识别输出（对应 Python 版 instrument.predict 的结果）
 struct YyRecognition {
     std::string cls;                // 类别：KaiGuanOFF / DengON / YiBiao / box_open / broken ...
     float score = 0;                // 置信度 [0,1]
     float x1 = 0, y1 = 0, x2 = 0, y2 = 0;   // 识别框（像素）
     float angle = 0;                // 指针角度（仅 YiBiao 用）
+    bool  angleValid = true;        // 指针角度是否有效；缺指针模型/执行失败时为 false，不能换算成 0 读数
+};
+
+// 推理返回值：状态 + 受影响类型掩码(bit n 对应标定 type n) + 有效识别框。
+//   status != Success 且 failedTypeMask == 0 表示整帧都不可用（如解码失败）；
+//   PartialFailure 时只跳过 failedTypeMask 覆盖的业务点，其余点继续判定。
+struct InferenceResult {
+    InferenceStatus status = InferenceStatus::Success;
+    unsigned failedTypeMask = 0;
+    std::vector<YyRecognition> recs;
 };
 
 // —— 判定结果 ——
@@ -85,6 +115,8 @@ public:
     //   直接为该预置位产出一个"截图点"(InspectionPoint::snapshotOnly), 抓完图即上报。
     static constexpr unsigned kAlgoSnapshot = 1u << 30;
     static unsigned algoTypeMask(const std::string& algo);
+    // 标定 type -> 平台 algo 名（replay/测试构造归一任务用）；未知 type 返回空串。
+    static std::string algoNameOfType(int type);
     // 位掩码 → 可读名字，仅用于日志
     static std::string maskToString(unsigned mask);
 
@@ -110,22 +142,47 @@ JsonPtr assembleYyReport(const std::string& taskName,
 class IInspector {
 public:
     virtual ~IInspector() = default;
-    virtual void recognize(int channel, int presetSn, const FrameHandle&,
-                           FrameBlockPool&, std::vector<YyRecognition>& out) = 0;
+    // 返回状态 + 识别结果；推理失败不能伪装成“空识别结果=正常未检出”。
+    virtual InferenceResult recognize(int channel, int presetSn, const FrameHandle&,
+                                      FrameBlockPool&) = 0;
+    // 本实现具备的标定类型能力位(bit n = 标定 type n)；route 展开前用于过滤无能力点。
+    virtual unsigned supportedTypeMask() const = 0;
 };
 
-// 仿真推理：按预置位查场景表（标准图坐标），无场景返回空(判定走失败路径)
+// 仿真推理：按预置位查场景表（标准图坐标），无场景返回空(正常未检出)
 class MockInspector final : public IInspector {
 public:
     void setScene(int presetSn, const std::vector<YyRecognition>& recs) { scenes_[presetSn] = recs; }
-    void recognize(int channel, int presetSn, const FrameHandle&,
-                   FrameBlockPool&, std::vector<YyRecognition>& out) override {
+    // 故障注入：让某预置位返回失败状态（failedTypeMask=0 表示整帧不可用）。
+    void setStatus(int presetSn, InferenceStatus st, unsigned failedTypeMask = 0) {
+        failureStatus_[presetSn] = st;
+        failureTypes_[presetSn]  = failedTypeMask;
+    }
+    void clearStatus(int presetSn) {
+        failureStatus_.erase(presetSn);
+        failureTypes_.erase(presetSn);
+    }
+    InferenceResult recognize(int channel, int presetSn, const FrameHandle&,
+                              FrameBlockPool&) override {
         (void)channel;
+        InferenceResult res;
+        auto fit = failureStatus_.find(presetSn);
+        if (fit != failureStatus_.end()) {
+            res.status = fit->second;
+            res.failedTypeMask = failureTypes_[presetSn];
+            return res;
+        }
         auto it = scenes_.find(presetSn);
-        if (it != scenes_.end()) out = it->second;
+        if (it != scenes_.end()) res.recs = it->second;
+        return res;
+    }
+    unsigned supportedTypeMask() const override {
+        return 0x3FEu;   // 标定 type 1..9（Mock 不做模型能力裁剪）
     }
 private:
     std::unordered_map<int, std::vector<YyRecognition>> scenes_;
+    std::unordered_map<int, InferenceStatus> failureStatus_;
+    std::unordered_map<int, unsigned> failureTypes_;
 };
 
 } // namespace iotbox

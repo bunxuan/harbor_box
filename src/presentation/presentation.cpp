@@ -359,8 +359,14 @@ int PresentationLayer::report(const Message& m) {
 }
 
 // G-1 上报邮箱容量上限: 与"水位替代无限增长"硬规约一致, 满则丢最旧(告警上报允许极小概率丢旧值,
-//   生产可改为落盘重试队列)。这里取一个足够宽松、又防失控的定值。
+//   生产可改为落盘重试队列)。条数 1024 与总字节 16MiB 双封顶；单条超预算直接拒收并记 dropped。
 static constexpr std::size_t EGRESS_CAP = 1024;
+static constexpr std::size_t EGRESS_CAP_BYTES = PresentationLayer::egressByteCapacity();
+
+static std::size_t estimateEgressBytes(const Message& m) {
+    if (m.payload.json) return m.payload.json->dump().size();
+    return m.payload.bytes.size();
+}
 
 void PresentationLayer::start() {
     mqtt_.connect("");
@@ -370,8 +376,12 @@ void PresentationLayer::start() {
     }
 }
 
-void PresentationLayer::stop() {
+void PresentationLayer::stopInbound() {
     mqtt_.close();
+}
+
+void PresentationLayer::stop() {
+    stopInbound();
     // 先让 egress 线程退出等待, 再把残留邮箱项在本线程内同步排干, 避免丢最后几条上报。
     if (egressOn_.exchange(false)) {
         egressCv_.notify_all();
@@ -382,23 +392,38 @@ void PresentationLayer::stop() {
         {
             std::lock_guard<std::mutex> g(egressMtx_);
             if (egressQ_.empty()) break;
-            m = std::move(egressQ_.front());
+            egressBytes_ -= egressQ_.front().second;
+            m = std::move(egressQ_.front().first);
             egressQ_.pop_front();
         }
         report(m);
     }
+    {
+        std::lock_guard<std::mutex> g(egressMtx_);
+        egressBytes_ = 0;
+    }
 }
 
 void PresentationLayer::enqueueEgress(const Message& m) {
+    const std::size_t bytes = estimateEgressBytes(m);
+    if (bytes > EGRESS_CAP_BYTES) {
+        const std::size_t dropped = ++egressDropped_;
+        logx::warn("", "[egress] single report %zu bytes exceeds mailbox budget %zu, dropping (total dropped %zu)\n",
+                   bytes, EGRESS_CAP_BYTES, dropped);
+        return;
+    }
     {
         std::lock_guard<std::mutex> g(egressMtx_);
-        if (egressQ_.size() >= EGRESS_CAP) {
-            egressQ_.pop_front();                                  // 满则丢最旧(有界, 防失控增长)
+        while (!egressQ_.empty() &&
+               (egressQ_.size() >= EGRESS_CAP || egressBytes_ + bytes > EGRESS_CAP_BYTES)) {
+            egressBytes_ -= egressQ_.front().second;
+            egressQ_.pop_front();                                  // 满则丢最旧(条数/字节双封顶)
             const std::size_t dropped = ++egressDropped_;
-            logx::info("", "[egress] mailbox full (%zu), dropping oldest report (total dropped %zu)\n",
-                       EGRESS_CAP, dropped);
+            logx::warn("", "[egress] mailbox full (bytes=%zu/%zu incoming=%zu), dropping oldest report (total dropped %zu)\n",
+                       egressBytes_, EGRESS_CAP_BYTES, bytes, dropped);
         }
-        egressQ_.push_back(m);                                      // 拷一份入队, 所有权交给消费者
+        egressQ_.emplace_back(m, bytes);                           // 拷一份入队, 所有权交给消费者
+        egressBytes_ += bytes;
     }
     egressCv_.notify_one();                                          // 唤醒 egress 线程
 }
@@ -413,7 +438,8 @@ void PresentationLayer::egressLoop() {
                 if (!egressOn_.load()) break;                        // 停机且已排空 -> 退出
                 continue;
             }
-            m = std::move(egressQ_.front());
+            egressBytes_ -= egressQ_.front().second;
+            m = std::move(egressQ_.front().first);
             egressQ_.pop_front();
         }                                            // 出锁后再做慢操作(HTTP POST), 不阻塞生产者入队
         report(m);

@@ -71,6 +71,7 @@ bool parseImageName(const std::string& stem, std::string& channelSn, int& preset
 struct PresetInfo {
     int busId = 0;
     std::string name;
+    int type = 0;          // 标定类型：用于构造任务级 algos（新协议 route 按 type 展开点表）
 };
 
 struct ChannelPlan {
@@ -188,6 +189,7 @@ int main(int argc, char** argv) {
         const int bus = static_cast<int>(cj["busId"].asInt(preset));
         const std::string name = cj["name"].asString("预置位" + std::to_string(bus));
         const std::string sip = cj["deviceSn"].asString("replay");
+        const int type = static_cast<int>(cj["type"].asInt(0));
 
         auto& plan = plans[ch];
         plan.channelSn = ch;
@@ -195,7 +197,7 @@ int main(int argc, char** argv) {
         auto& vec = plan.byPreset[preset];
         bool exists = false;
         for (const auto& p : vec) if (p.busId == bus) { exists = true; break; }
-        if (!exists) vec.push_back(PresetInfo{bus, name});
+        if (!exists) vec.push_back(PresetInfo{bus, name, type});
     }
 
     // —— 扫描图片，填 ReplayNvrDevice 的 channel+preset 映射 ——
@@ -304,6 +306,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[replay] inspector load failed: %s\n", err.c_str());
         return 6;
     }
+    // 与生产装配一致：按实际加载的模型过滤标定类型，避免无模型类型产出“未检出”假结论。
+    orch.setSupportedTypes(inspector.supportedTypeMask());
 
     HikConfig hik;
     hik.captureWidth = 960;
@@ -360,37 +364,104 @@ int main(int argc, char** argv) {
     orch.start();
 
     // —— 生成归一 cmd JSON；只包含真实有图的 预置位/业务点 ——
+    // 新协议 route 以任务级 algos 掩码按标定 type 展开点表，因此：
+    //   默认模式：一个物理预置位生成一条单预置位任务，algos 只带该位第一个可用业务点的类型，
+    //             等价于旧行为“每个物理位只取第一个业务点”；
+    //   IOTBOX_REPLAY_ALL=1：每通道一条任务，algos 取该通道所选预置位全部类型并集，
+    //             按 calibration.json 展开全部业务点。
     Json cmdJson = Json::object();
     cmdJson["message_id"] = Json("replay");
-    // 默认一个物理预置位只取第一个业务点，对应 71 张真实抓图；
-    // 需要按 calibration.json 展开全部 365 个业务点时设 IOTBOX_REPLAY_ALL=1。
     const bool allPoints = std::getenv("IOTBOX_REPLAY_ALL") != nullptr;
+    const unsigned supported = inspector.supportedTypeMask();
     Json tasks = Json::array();
+    auto addAlgo = [](Json& algos, std::vector<std::string>& seen, int type) {
+        const std::string name = InspectionJudge::algoNameOfType(type);
+        if (name.empty()) return false;
+        if (std::find(seen.begin(), seen.end(), name) == seen.end()) {
+            seen.push_back(name);
+            algos.push_back(Json(name));
+        }
+        return true;
+    };
+    auto makePresetJson = [](int sn, const PresetInfo& b) {
+        Json o = Json::object();
+        o["presetId"] = Json(static_cast<std::int64_t>(sn));
+        o["presetBusId"] = Json(std::to_string(b.busId));
+        o["presetName"] = Json(b.name);
+        return o;
+    };
     for (auto& ch : chosen) {
         const std::string& channelSn = ch.first;
         auto& plan = plans[channelSn];
-        Json t = Json::object();
-        t["taskName"] = Json("replay");
-        t["alarmUpload"] = Json("");
-        t["cameraSipId"] = Json(plan.sipId.empty() ? "replay" : plan.sipId);
-        t["cameraChannel"] = Json(channelSn);
-        Json presets = Json::array();
-        for (auto& p : ch.second) {
-            const auto it = plan.byPreset.find(p.first);
-            if (it == plan.byPreset.end() || it->second.empty()) continue;
-            const std::size_t n = allPoints ? it->second.size() : 1;
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto& b = it->second[i];
-                Json o = Json::object();
-                o["presetId"] = Json(p.first);
-                o["presetBusId"] = Json(std::to_string(b.busId));
-                o["presetName"] = Json(b.name);
-                presets.push_back(o);
+        const std::string sip = plan.sipId.empty() ? "replay" : plan.sipId;
+        if (allPoints) {
+            Json t = Json::object();
+            t["taskName"] = Json("replay");
+            t["alarmUpload"] = Json("");
+            t["cameraSipId"] = Json(sip);
+            t["cameraChannel"] = Json(channelSn);
+            Json algos = Json::array();
+            std::vector<std::string> seenAlgos;
+            Json presets = Json::array();
+            for (auto& p : ch.second) {
+                const auto it = plan.byPreset.find(p.first);
+                if (it == plan.byPreset.end() || it->second.empty()) continue;
+                bool anySupported = false;
+                for (const auto& b : it->second) {
+                    addAlgo(algos, seenAlgos, b.type);   // 保留校准类型，route 再按 inspector 能力过滤
+                    if (b.type > 0 && (supported & (1u << b.type))) anySupported = true;
+                }
+                if (!anySupported) continue;
+                presets.push_back(makePresetJson(p.first, it->second.front()));
+            }
+            if (presets.size() > 0 && algos.size() > 0) {
+                t["algos"] = algos;
+                t["presetCount"] = Json(static_cast<std::int64_t>(presets.size()));
+                t["presets"] = presets;
+                tasks.push_back(t);
+            } else {
+                std::fprintf(stderr, "[replay] channel %s: no supported calibrated point -> task skipped\n",
+                             channelSn.c_str());
+            }
+        } else {
+            std::size_t taskNo = 0;
+            for (auto& p : ch.second) {
+                const auto it = plan.byPreset.find(p.first);
+                if (it == plan.byPreset.end() || it->second.empty()) continue;
+                const PresetInfo* pick = nullptr;
+                for (const auto& b : it->second) {
+                    if (b.type > 0 && (supported & (1u << b.type)) &&
+                        !InspectionJudge::algoNameOfType(b.type).empty()) {
+                        pick = &b;
+                        break;
+                    }
+                }
+                if (!pick) {
+                    // 兼容没设 supportedTypes 的旧场景，再退到任意可映射类型；模型不支持时由 route 过滤。
+                    for (const auto& b : it->second) {
+                        if (!InspectionJudge::algoNameOfType(b.type).empty()) { pick = &b; break; }
+                    }
+                }
+                if (!pick) {
+                    std::fprintf(stderr, "[replay] channel %s preset %d: no valid business type -> skipped\n",
+                                 channelSn.c_str(), p.first);
+                    continue;
+                }
+                Json t = Json::object();
+                t["taskName"] = Json("replay-p" + std::to_string(p.first) + "-" + std::to_string(taskNo++));
+                t["alarmUpload"] = Json("");
+                t["cameraSipId"] = Json(sip);
+                t["cameraChannel"] = Json(channelSn);
+                Json algos = Json::array();
+                algos.push_back(Json(InspectionJudge::algoNameOfType(pick->type)));
+                Json presets = Json::array();
+                presets.push_back(makePresetJson(p.first, *pick));
+                t["algos"] = algos;
+                t["presetCount"] = Json(static_cast<std::int64_t>(presets.size()));
+                t["presets"] = presets;
+                tasks.push_back(t);
             }
         }
-        t["presetCount"] = Json(static_cast<std::int64_t>(presets.size()));
-        t["presets"] = presets;
-        if (presets.size() > 0) tasks.push_back(t);
     }
     cmdJson["tasks"] = tasks;
     const int expected = [&]() {
@@ -403,8 +474,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[replay] no executable presets\n");
         return 7;
     }
-    std::printf("[replay] executing %d business point(s) from %zu channel(s)\n",
-                expected, tasks.size());
+    std::printf("[replay] executing %d preset(s) in %zu task(s), allPoints=%d\n",
+                expected, tasks.size(), allPoints ? 1 : 0);
 
     const auto t0 = std::chrono::steady_clock::now();
     Message cmd;
