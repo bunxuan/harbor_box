@@ -103,6 +103,8 @@ int main(int argc, char** argv) {
 
     for (auto& c : a.caps) c->start();
     a.inf->start();
+    a.uploadWorker.start();
+    a.reportUnit.start();
     a.orch.start();
 
     // —— 任务：永耀原始 payload -> YongYaoCodec（新协议） ——
@@ -159,15 +161,20 @@ int main(int argc, char** argv) {
     if (a.orch.phase() != InspPhase::DONE)
         logx::info("", "[lab] wait timeout, command may still be running");
 
-    logx::info("", "[lab] phase=%d processed=%zu reports=%zu aborted=%zu",
+    logx::info("", "[lab] phase=%d processed=%zu reportsAccepted=%zu reportsGenerated=%zu aborted=%zu",
                static_cast<int>(a.orch.phase()), a.orch.processedCount(),
-               a.orch.reportCount(), a.orch.abortedCount());
+               a.orch.reportCount(), a.reportUnit.reportsGenerated(), a.orch.abortedCount());
 
-    if (a.orch.phase() == InspPhase::DONE) a.orch.waitUploadsIdle(5000);
+    if (a.orch.phase() == InspPhase::DONE) {
+        a.reportUnit.waitIdle(5000);
+        a.uploadWorker.waitIdle(5000);
+    }
     a.orch.requestStop();
     for (auto& c : a.caps) c->stop();
     a.inf->stop();
     a.orch.stop();
+    a.reportUnit.stop();
+    a.uploadWorker.stop();
     if (a.cam) a.cam->close();
     // 成功判据: 出过报告(巡检) 或 至少完成一个点(图片采集没有报告, reports 恒为 0)
     return (a.orch.reportCount() > 0 || a.orch.processedCount() > 0) ? 0 : 7;

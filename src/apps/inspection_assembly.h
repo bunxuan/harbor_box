@@ -58,6 +58,8 @@ public:
     RuntimeManager      rt;
     ResourceProfileSet  ps;
     MessageBus          bus;
+    UploadWorker        uploadWorker;  // 图片上传服务（声明在 reportUnit 之前，析构晚于 reportUnit）
+    ReportUnit          reportUnit;    // 报告处理单元（只依赖 core 接口，由入口/装配根注入总线与上传服务）
     InspectionOrchestrator orch;
     // 推理
 #ifdef IOTBOX_ASSEMBLY_WITH_RKNN

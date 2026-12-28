@@ -309,6 +309,51 @@ private:
     std::atomic<std::uint64_t> used_{0}; // 空闲位图: bit=1 已占用; acquire 占位 / 末次 release 清位
 };
 
+// ============================================================
+//  FrameLease：帧槽所有权的 RAII 凭据（移动语义，禁止拷贝）
+//   - 构造时接管一个已经属于调用方的 FrameHandle（refs 已计入本持有者）；
+//   - 析构自动 release；显式 reset() 可提前归还；
+//   - 跨单元/队列流转时用 std::move(lease) 转移所有权，避免"发完消息又手工 release"的双重释放/漏放。
+//   - 只表达单拥有者；需要多消费者时由上层显式 retain 后再包第二个 lease（当前巡检链不需要）。
+// ============================================================
+class FrameLease final {
+public:
+    FrameLease() = default;
+    FrameLease(FrameBlockPool* pool, const FrameHandle& h) : pool_(pool), handle_(h) {}
+    ~FrameLease() { reset(); }
+
+    FrameLease(const FrameLease&) = delete;
+    FrameLease& operator=(const FrameLease&) = delete;
+    FrameLease(FrameLease&& other) noexcept : pool_(other.pool_), handle_(other.handle_) {
+        other.pool_ = nullptr;
+        other.handle_ = FrameHandle{};
+    }
+    FrameLease& operator=(FrameLease&& other) noexcept {
+        if (this != &other) {
+            reset();
+            pool_ = other.pool_;
+            handle_ = other.handle_;
+            other.pool_ = nullptr;
+            other.handle_ = FrameHandle{};
+        }
+        return *this;
+    }
+
+    explicit operator bool() const { return pool_ != nullptr && static_cast<bool>(handle_); }
+    const FrameHandle& handle() const { return handle_; }
+    FrameBlockPool* pool() const { return pool_; }
+
+    // 提前归还帧槽并清空自己（可重复调用）。
+    void reset() {
+        if (pool_ && handle_) pool_->release(handle_);
+        pool_ = nullptr;
+        handle_ = FrameHandle{};
+    }
+private:
+    FrameBlockPool* pool_ = nullptr;
+    FrameHandle     handle_{};
+};
+
 // ————————————————————————————————————————————————
 //  媒体设备(ZLMediaKit/ONVIF 的封装位, 本实现内置"合成帧源"以便端到端跑通)
 //  生产替换: grab() 内部接 RTSP 拉流 + MPP 硬解写入 FrameBlockPool, 其余接口不变。

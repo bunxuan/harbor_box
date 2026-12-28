@@ -19,17 +19,29 @@ int WorkerUnitBase::post(const Task& t) {
 int WorkerUnitBase::start() {
     std::lock_guard<std::mutex> g(poolMtx_);
     if (!pool_.empty()) return static_cast<int>(pool_.size());   // 幂等: 重复 start 不重复起线程
-    running_.store(true);
-    for (std::uint32_t i = 0; i < threads_; ++i)
-        pool_.emplace_back(&WorkerUnitBase::runLoop, this);
+    running_.store(true, std::memory_order_release);
+    try {
+        for (std::uint32_t i = 0; i < threads_; ++i)
+            pool_.emplace_back(&WorkerUnitBase::runLoop, this);
+    } catch (...) {
+        running_.store(false, std::memory_order_release);
+        for (auto& th : pool_) if (th.joinable()) th.join();
+        pool_.clear();
+        return -1;
+    }
     return static_cast<int>(threads_);
 }
 
 void WorkerUnitBase::stop() {
-    running_.store(false);
-    // 线程最多在一个 waitPop 超时(50ms)后看到标志并退出；这里统一 join。
+    // 持池锁串行化 start/stop: 运行标志与线程列表在同一临界区更新, 避免 start 与 stop 交错。
     std::lock_guard<std::mutex> g(poolMtx_);
-    for (auto& th : pool_) if (th.joinable()) th.join();
+    running_.store(false, std::memory_order_release);
+    // 线程最多在一个 waitPop 超时(50ms)后看到标志并退出；这里统一 join。
+    for (auto& th : pool_) {
+        if (!th.joinable()) continue;
+        if (th.get_id() == std::this_thread::get_id()) th.detach();
+        else th.join();
+    }
     pool_.clear();
 }
 

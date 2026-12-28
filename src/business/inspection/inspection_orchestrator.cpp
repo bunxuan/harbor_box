@@ -15,54 +15,44 @@
 
 namespace iotbox {
 
-namespace {
-// 图片上传旁路队列上限：条数 + 总字节双封顶；满则拒新并记日志，绝不无限增长。
-constexpr std::size_t kUploadQueueCap = 64;
-constexpr std::size_t kUploadQueueBytes = 16u * 1024u * 1024u;   // 16 MiB
-} // namespace
-
 // ==================================================================
 //  InspectionOrchestrator(编排者)
 // ==================================================================
 InspectionOrchestrator::InspectionOrchestrator() = default;
 InspectionOrchestrator::~InspectionOrchestrator() {
-    stopUploadWorker();
+    stop();                                  // 先停本单元线程再析构成员；报告/上传线程由装配根按序停
 }
 
 void InspectionOrchestrator::init(RuntimeManager& rt) {
     rt_ = &rt;
     TypedUnitBase<OrchMessage>::init(rt);     // 建本单元强类型输入队列
     if (input_) {
-        // 背压丢弃: 采图/识别回流都可能带帧句柄, 丢消息必须把帧还回池，
+        // 背压丢弃: 采图/识别回流都可能带帧所有权; 丢消息由事件内 FrameLease 自动还池，
         //   并把对应预置位计入 skipped，避免 route 永远等不齐 judged+skipped。
         input_->setDiscardHook([this](OrchMessage& m) {
             if (auto* recEv = std::get_if<RecognizedEvent>(&m)) {
-            const FrameHandle h = recEv->frame;
-            const std::string routeId = recEv->routeId;
-            const int sn = recEv->presetSn;
-            if (h && framePool_) framePool_->release(h);
-            onRecognizedDropped(routeId, sn);
-        } else if (auto* capEv = std::get_if<CapturedEvent>(&m)) {
-            const FrameHandle h = capEv->frame;
-            const std::string routeId = capEv->routeId;
-            const int sn = capEv->presetSn;
-            if (h && framePool_) framePool_->release(h);
-            onCapturedDropped(routeId, sn);
-        }
+                const std::string routeId = recEv->routeId;
+                const int sn = recEv->presetSn;
+                recEv->frame.reset();
+                onRecognizedDropped(routeId, sn);
+            } else if (auto* capEv = std::get_if<CapturedEvent>(&m)) {
+                const std::string routeId = capEv->routeId;
+                const int sn = capEv->presetSn;
+                capEv->frame.reset();
+                onCapturedDropped(routeId, sn);
+            }
         });
     }
 }
 
 void InspectionOrchestrator::start() {
     TypedUnitBase<OrchMessage>::start();
-    startUploadWorker();
 }
 
 void InspectionOrchestrator::stop() {
     requestStop();
     TypedUnitBase<OrchMessage>::stop();
     drainInputQueue();
-    stopUploadWorker();
 }
 
 void InspectionOrchestrator::attach(RuntimeManager& rt, DeviceManager* dev, IMessageBus* bus,
@@ -128,7 +118,6 @@ void InspectionOrchestrator::attachInspectionUnits(const std::map<int, YyCapture
     std::lock_guard<std::recursive_mutex> g(mtx_);
     captureUnits_ = caps;
     inferUnit_ = inf;
-    framePool_ = inf ? inf->pool() : nullptr;   // 陈旧帧释放用(与单元同一池)
 }
 
 void InspectionOrchestrator::setCalibration(int channel, int busId, const YyCalibration& cal) {
@@ -249,111 +238,8 @@ void InspectionOrchestrator::drainInputQueue() {
     if (!input_) return;
     OrchMessage m;
     std::size_t n = 0;
-    while (input_->waitPop(m, 0)) {
-        ++n;
-        FrameHandle h;
-        if (auto* ev = std::get_if<RecognizedEvent>(&m)) h = ev->frame;
-        else if (auto* cv = std::get_if<CapturedEvent>(&m)) h = cv->frame;
-        if (h && framePool_) framePool_->release(h);
-    }
+    while (input_->waitPop(m, 0)) ++n;   // 事件内 FrameLease 随消息析构自动归还
     if (n) logx::warn("orchestrator", "drained %zu leftover message(s) at stop", n);
-}
-
-// ==================================================================
-//  异步图片上传：单 worker + 有界队列（条数/字节双预算）
-// ==================================================================
-void InspectionOrchestrator::startUploadWorker() {
-    std::lock_guard<std::mutex> g(uploadMtx_);
-    if (uploadStopped_ || uploadRunning_ || uploadTh_.joinable()) return;
-    uploadRunning_ = true;
-    uploadTh_ = std::thread(&InspectionOrchestrator::uploadLoop, this);
-}
-
-void InspectionOrchestrator::stopUploadWorker() {
-    {
-        std::lock_guard<std::mutex> g(uploadMtx_);
-        uploadStopped_ = true;
-        uploadRunning_ = false;
-        if (!uploadQ_.empty()) {
-            uploadDropped_ += uploadQ_.size();
-            logx::warn("orchestrator", "upload stop: dropped %zu queued image(s)", uploadQ_.size());
-            uploadQ_.clear();
-            uploadBytes_ = 0;
-        }
-    }
-    uploadCv_.notify_all();
-    if (uploadTh_.joinable() && uploadTh_.get_id() != std::this_thread::get_id())
-        uploadTh_.join();
-}
-
-bool InspectionOrchestrator::enqueueImageUpload(ImageUploadRequest&& req) {
-    if (!uploader_ || req.url.empty() || !req.ownedJpeg || req.len == 0) return false;
-    if (req.len > kUploadQueueBytes) {
-        uploadDropped_.fetch_add(1);
-        logx::warn("orchestrator", "upload dropped: single image %zu bytes exceeds budget %zu",
-                   req.len, kUploadQueueBytes);
-        return false;
-    }
-    startUploadWorker();                     // 幂等；直接调用 handleNow 的测试也能工作
-    {
-        std::lock_guard<std::mutex> g(uploadMtx_);
-        if (uploadStopped_) return false;
-        if (uploadQ_.size() >= kUploadQueueCap ||
-            uploadBytes_ + req.len > kUploadQueueBytes) {
-            uploadDropped_.fetch_add(1);
-            logx::warn("orchestrator", "upload dropped: queue full (count=%zu bytes=%zu, req=%zu)",
-                       uploadQ_.size(), uploadBytes_, req.len);
-            return false;
-        }
-        uploadBytes_ += req.len;
-        uploadQ_.push_back(std::move(req));
-    }
-    uploadQueued_.fetch_add(1);
-    uploadCv_.notify_one();
-    return true;
-}
-
-void InspectionOrchestrator::uploadLoop() {
-    for (;;) {
-        ImageUploadRequest req;
-        {
-            std::unique_lock<std::mutex> lk(uploadMtx_);
-            uploadCv_.wait(lk, [this] { return !uploadRunning_ || !uploadQ_.empty(); });
-            if (!uploadRunning_) break;
-            if (uploadQ_.empty()) continue;
-            req = std::move(uploadQ_.front());
-            uploadQ_.pop_front();
-            uploadBytes_ -= req.len;
-            uploadActive_ = true;
-        }
-        const auto t0 = std::chrono::steady_clock::now();
-        const int code = uploader_ ? uploader_->upload(req) : 0;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0).count();
-        const bool kindSilent = (req.kind == ImageUploadKind::SILENT);
-        if (code >= 200 && code < 300) {
-            uploadOk_.fetch_add(1);
-            logx::info("", "[preset %d] %s upload OK http=%d (ch=%s, %zu bytes, %lldms)",
-                       req.presetSn, kindSilent ? "silent" : "snapshot", code,
-                       req.channel.c_str(), req.len, static_cast<long long>(ms));
-        } else {
-            uploadFailed_.fetch_add(1);
-            logx::warn("", "[preset %d] %s upload FAILED http=%d (ch=%s, %zu bytes, %lldms)",
-                       req.presetSn, kindSilent ? "silent" : "snapshot", code,
-                       req.channel.c_str(), req.len, static_cast<long long>(ms));
-        }
-        {
-            std::lock_guard<std::mutex> g(uploadMtx_);
-            uploadActive_ = false;
-        }
-        uploadCv_.notify_all();
-    }
-}
-
-bool InspectionOrchestrator::waitUploadsIdle(int timeoutMs) {
-    std::unique_lock<std::mutex> lk(uploadMtx_);
-    return uploadCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 0),
-                              [this] { return uploadQ_.empty() && !uploadActive_; });
 }
 
 } // namespace iotbox

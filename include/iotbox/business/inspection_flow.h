@@ -86,7 +86,7 @@ struct CapturedEvent {
     int         attempts = 0;
     double      clarity = 0.0;
     float       dx = 0.f, dy = 0.f;
-    FrameHandle frame;               // 成功帧句柄（所有权随事件转移）
+    FrameLease  frame;               // 成功帧所有权（RAII 随事件转移；失败时为空）
 };
 
 // 编排者 -> 推理单元：一次识别请求（帧所有权随请求转移）
@@ -95,16 +95,16 @@ struct InferRequest {
     int         channel = 0;
     int         presetSn = 0;
     float       dx = 0.f, dy = 0.f;
-    FrameHandle frame;
+    FrameLease  frame;
 };
 
-// 推理单元 -> 编排者：一次识别结果（帧句柄所有权转回编排者，判完由它统一 release）
+// 推理单元 -> 编排者：一次识别结果（帧所有权转回编排者，判定后交给 ReportUnit）
 struct RecognizedEvent {
     std::string routeId;
     int         channel = 0;
     int         presetSn = 0;
     float       dx = 0.f, dy = 0.f;
-    FrameHandle frame;
+    FrameLease  frame;
     InferenceStatus status = InferenceStatus::Success;
     unsigned    failedTypeMask = 0;  // bit n = 标定 type n；status!=Success 且为 0 表示整帧不可用
     std::vector<YyRecognition> recs;

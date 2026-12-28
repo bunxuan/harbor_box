@@ -4,9 +4,13 @@
 // 返回码: 0=全部通过, 1=存在失败(失败项逐条打印)。
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,6 +36,14 @@ static ByteBuffer toBytes(const std::string& s) {
     ByteBuffer b;
     b.data.assign(s.begin(), s.end());
     return b;
+}
+static bool waitUntil(const std::function<bool()>& pred, int timeoutMs = 3000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
 }
 
 // 假 NVR HTTP：只验证 NvrDevice 拼的 URL 和 JPEG 落槽，不碰真实网络。
@@ -109,6 +121,80 @@ private:
     int entered_ = 0;
     int completed_ = 0;
     std::size_t lastLen_ = 0;
+};
+
+// 测试用 ReportUnit + UploadWorker 组合：按生产关闭顺序 ReportUnit 先于 UploadWorker。
+struct ReportPipeline {
+    UploadWorker uploadWorker;
+    ReportUnit reportUnit;
+
+    void init(RuntimeManager& rt, IMessageBus* bus, IImageUploader* uploader,
+              IReportImageEncoder* encoder = nullptr) {
+        uploadWorker.setUploader(uploader);
+        reportUnit.configure(rt.profiles().orchestrator);
+        reportUnit.init(rt);
+        reportUnit.attachBus(bus);
+        reportUnit.attachUploadWorker(&uploadWorker);
+        reportUnit.setImageEncoder(encoder);
+    }
+    bool waitIdle(int timeoutMs = 3000) {
+        return reportUnit.waitIdle(timeoutMs) && uploadWorker.waitIdle(timeoutMs);
+    }
+    void stop() {
+        reportUnit.stop();
+        uploadWorker.stop();
+    }
+};
+
+// 批量配图替身：记录每帧 encodeBatch 调用次数/参数，并输出可区分的伪 base64。
+class CountingBatchEncoder final : public IReportImageEncoder {
+public:
+    std::atomic<int> batchCalls{0};
+    std::atomic<int> needPlainLast{-1};
+    std::atomic<int> boxCountLast{-1};
+    bool encodeBatch(const FrameHandle&, FrameBlockPool&, bool needPlain,
+                     const std::vector<ReportImageBox>& boxes,
+                     std::string& plainOut, std::vector<std::string>& boxedOut) override {
+        batchCalls.fetch_add(1);
+        needPlainLast.store(needPlain ? 1 : 0);
+        boxCountLast.store(static_cast<int>(boxes.size()));
+        plainOut = needPlain ? "PLAIN_IMG" : "";
+        boxedOut.assign(boxes.size(), "");
+        for (std::size_t i = 0; i < boxes.size(); ++i) boxedOut[i] = "BOX:" + boxes[i].text;
+        return true;
+    }
+};
+
+// 可控阻塞的配图替身：验证 ReportUnit 有界队列拒绝与帧释放。
+class GatedBatchEncoder final : public IReportImageEncoder {
+public:
+    bool encodeBatch(const FrameHandle&, FrameBlockPool&, bool needPlain,
+                     const std::vector<ReportImageBox>&,
+                     std::string& plainOut, std::vector<std::string>& boxedOut) override {
+        std::unique_lock<std::mutex> lk(m_);
+        entered_ = true;
+        cv_.notify_all();
+        cv_.wait(lk, [this] { return release_; });
+        plainOut = needPlain ? "GATED" : "";
+        boxedOut.assign(0, std::string());
+        return true;
+    }
+    bool waitEntered(int timeoutMs) {
+        std::unique_lock<std::mutex> lk(m_);
+        return cv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this] { return entered_; });
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            release_ = true;
+        }
+        cv_.notify_all();
+    }
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool entered_ = false;
+    bool release_ = false;
 };
 
 // 构造永耀下发命令 JSON（现行新协议形状：task 级 algo 逗号串 + preset_bus_id=null）。
@@ -317,34 +403,36 @@ int main() {
         raw->injectBlurryOnce(1, 3, 90.f);
         for (int i = 0; i < 3; ++i) raw->injectBlurryOnce(1, 4, 60.f);
 
-        const auto o1 = cap.capturePreset(1, 2);
+        auto o1 = cap.capturePreset(1, 2);
         check(o1.ok && o1.meta.attempts == 1 && o1.meta.clarity == 200.f,
               "T5.1 normal preset passed in 1 attempt");
-        check(raw->pool().refsOf(o1.frame) == 1, "T5.2 frame handle refs=1");
-        raw->pool().release(o1.frame);
-        check(raw->pool().refsOf(o1.frame) == 0, "T5.3 released, refcount zero, back to pool");
+        const FrameHandle h1 = o1.frame.handle();
+        check(raw->pool().refsOf(h1) == 1, "T5.2 frame handle refs=1");
+        o1.frame.reset();
+        check(raw->pool().refsOf(h1) == 0, "T5.3 FrameLease reset releases, refcount zero, back to pool");
         {
             FrameMeta staleMeta;
-            raw->pool().retain(o1.frame);
-            check(raw->pool().refsOf(o1.frame) == 0 &&
-                  raw->pool().map(o1.frame) == nullptr &&
-                  !raw->pool().getMeta(o1.frame, staleMeta) &&
-                  !raw->pool().setMeta(o1.frame, staleMeta),
+            raw->pool().retain(h1);
+            check(raw->pool().refsOf(h1) == 0 &&
+                  raw->pool().map(h1) == nullptr &&
+                  !raw->pool().getMeta(h1, staleMeta) &&
+                  !raw->pool().setMeta(h1, staleMeta),
                   "T5.3b zero-ref stale handle cannot retain/map/getMeta/setMeta");
         }
-        const auto o2 = cap.capturePreset(1, 3);
+        auto o2 = cap.capturePreset(1, 3);
         check(o2.ok && o2.meta.attempts == 2 && o2.meta.clarity == 200.f,
               "T5.4 blurry retry: 2nd attempt ok");
-        raw->pool().release(o2.frame);
+        const FrameHandle h2 = o2.frame.handle();
+        o2.frame.reset();
         // Python 口径: 第 3 次仍糊也照用(不丢点), 只在中间轮次重拍
-        const auto o3 = cap.capturePreset(1, 4);
+        auto o3 = cap.capturePreset(1, 4);
         check(o3.ok && o3.meta.attempts == 3 && o3.meta.clarity < 120.f,
               "T5.5 persistently blurry: 3rd attempt used anyway (python parity)");
-        raw->pool().release(o3.frame);
-        const auto o4 = cap.capturePreset(1, 5);
-        check(o4.ok && o4.frame.epoch > o2.frame.epoch,
+        o3.frame.reset();
+        auto o4 = cap.capturePreset(1, 5);
+        check(o4.ok && o4.frame.handle().epoch > h2.epoch,
               "T5.6 slot reuse epoch increments (anti-ABA)");
-        raw->pool().release(o4.frame);
+        o4.frame.reset();
         check(cap.goHome(1), "T5.7 go home preset 1");
 
         // —— T5.8 真机 ISAPI 拼 URL / JPEG 落槽（假 HTTP，不碰真实 NVR） ——
@@ -366,7 +454,19 @@ int main() {
         void* jp = raw->pool().map(jh);
         const std::uint8_t* jb = static_cast<std::uint8_t*>(jp);
         check(jb && jb[0] == 0xFF && jb[1] == 0xD8, "T5.12 JPEG bytes landed in frame slot");
-        raw->pool().release(jh);
+        {
+            FrameLease lease(&raw->pool(), jh);
+            check(raw->pool().refsOf(jh) == 1 && static_cast<bool>(lease),
+                  "T5.13 FrameLease owns acquired frame");
+            {
+                FrameLease moved = std::move(lease);
+                check(!static_cast<bool>(lease) && static_cast<bool>(moved) &&
+                      raw->pool().refsOf(jh) == 1,
+                      "T5.14 FrameLease move transfers single ownership");
+            }
+            check(raw->pool().refsOf(jh) == 0 && raw->pool().inUse() == 0,
+                  "T5.15 FrameLease destructor returns frame to pool");
+        }
         raw->setHttpClient(nullptr);
     }
 
@@ -399,9 +499,12 @@ int main() {
         RuntimeManager rt;
         DefaultProfileProvider prof;
         rt.init(prof.forPlatform(PlatformId::RK3588));
+        ReportPipeline rp;
+        rp.init(rt, &bus, nullptr, nullptr);
         InspectionOrchestrator orch;
         orch.configure(rt.profiles().orchestrator);
         orch.init(rt);
+        orch.setReportUnit(&rp.reportUnit);
         // 永耀两单元: 采图(阻塞时序在自己的线程) + 推理(真机换 RKNN 实现)
         YyCaptureUnit capUnit;
         capUnit.configure(rt.profiles().stream);   // 单线程采图单元
@@ -433,13 +536,15 @@ int main() {
         bus.subscribe(topics::kCmdInspectionStop, [&](const Message&) { orch.requestStop(); });
         capUnit.start();
         infUnit.start();
+        rp.uploadWorker.start();
+        rp.reportUnit.start();
         orch.start();
         layer.start();
 
         // 第一轮: 完整巡检 5 预置位
         ByteBuffer cmdRaw = toBytes(makeCommand("t6-run", 0, 2, 6));
         layer.injectInbound(1, cmdRaw);
-        std::this_thread::sleep_for(800ms);
+        waitUntil([&] { return orch.processedCount() == 4 && orch.reportCount() == 4; }, 3000);
         const std::size_t round1 = orch.reportCount();
         check(orch.processedCount() == 4 && round1 == 4,
               "T6.1 full run: 4/4 calibrated presets judged and reported (p4 has no calibration -> not routed)");
@@ -454,19 +559,23 @@ int main() {
             stop["message_id"] = Json("stop");
             layer.injectInbound(1, toBytes(stop.dump()));
         }
-        std::this_thread::sleep_for(500ms);
+        waitUntil([&] { return orch.phase() == InspPhase::DONE && orch.abortedCount() >= 1; }, 2000);
         check(orch.abortedCount() >= 1, "T6.2 stop command aborted remaining presets");
+        waitUntil([&] { return orch.reportCount() > round1; }, 2000);
         check(orch.reportCount() > round1, "T6.3 presets done before stop still reported");
 
         // egress 全部发出: 永耀报告走 HTTP POST(alarm_upload), 不再占 MQTT 发送口
-        std::this_thread::sleep_for(100ms);
+        rp.reportUnit.waitIdle(3000);
+        waitUntil([&] { return http.postCount() == orch.reportCount(); }, 2000);
         check(http.postCount() == orch.reportCount(), "T6.4 egress HTTP posts == reports (no loss)");
         check(http.lastUrl == "https://www.p-weishi.com:8403/bgd_interface/dataTrans/inspectionTour" &&
               http.lastToken == "test-token",
               "T6.5 egress target/token from command, not config default");
-        orch.stop();
-        infUnit.stop();
+        orch.requestStop();
         capUnit.stop();
+        infUnit.stop();
+        orch.stop();
+        rp.stop();
         layer.stop();
     }
 
@@ -576,9 +685,11 @@ int main() {
         orch.setReportToken("t8-token");
 
         RecordingUploader up;
-        orch.setImageUploader(&up);
         orch.setUploadDefaults("http://inspection.test/upload", "http://silent.test/upload");
         orch.setConfidenceThresholds(0.1f, 0.6f);
+        ReportPipeline rp;
+        rp.init(rt, &bus, &up, nullptr);
+        orch.setReportUnit(&rp.reportUnit);
 
         YyCalibration c2; c2.type = 2; c2.x1 = 500; c2.y1 = 400; c2.x2 = 560; c2.y2 = 460;
         orch.setCalibration(1, 2, c2);
@@ -599,13 +710,16 @@ int main() {
         bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) { layer.enqueueEgress(m); });
         capUnit.start();
         infUnit.start();
+        rp.uploadWorker.start();
+        rp.reportUnit.start();
         orch.start();
         layer.start();
 
         ByteBuffer cmdRaw = toBytes(makeCommand("t8-run", 0, 2, 6));
         layer.injectInbound(1, cmdRaw);
-        std::this_thread::sleep_for(800ms);
-        orch.waitUploadsIdle(2000);   // 异步上传队列排空后再断言记录
+        waitUntil([&] { return orch.phase() == InspPhase::DONE; }, 3000);
+        rp.waitIdle(3000);            // 等 ReportUnit 编完/发完报告，UploadWorker 上传完
+        waitUntil([&] { return http.postCount() == 2; }, 2000);
 
         check(orch.processedCount() == 4, "T8.1 all 4 business points judged");
         check(orch.reportCount() == 2 && http.postCount() == 2,
@@ -628,8 +742,8 @@ int main() {
             "{\"event\":\"/snapshot_task_config\",\"message_id\":\"t8-snap\","
             "\"task_config\":[{\"task_name\":77,\"upload_url\":\"http://snap.test/upload\"}]}";
         layer.injectInbound(1, toBytes(snapCmd));
-        std::this_thread::sleep_for(800ms);
-        orch.waitUploadsIdle(2000);   // 异步上传队列排空后再断言记录
+        waitUntil([&] { return orch.phase() == InspPhase::DONE && orch.processedCount() == 8; }, 4000);
+        rp.waitIdle(3000);            // ReportUnit 拷贝/交上传 + UploadWorker 完成
         int insUp = 0;
         bool got2 = false, got3 = false, got5 = false, got6 = false, urlOk = true, bytesOk = true;
         for (const auto& u : up.reqs) {
@@ -647,9 +761,11 @@ int main() {
         check(orch.reportCount() == 2,
               "T8.8 snapshot capture line uploads only (no report to platform)");
 
-        orch.stop();
-        infUnit.stop();
+        orch.requestStop();
         capUnit.stop();
+        infUnit.stop();
+        orch.stop();
+        rp.stop();
         layer.stop();
     }
 
@@ -1018,6 +1134,10 @@ int main() {
         cap.configure(ps.stream);
         cap.init(rt);
         orch.attachInspectionUnits(&cap, nullptr);       // 不启动采图：让 route 保持在途以注入识别事件
+        MessageBus bus;
+        ReportPipeline rp;
+        rp.init(rt, &bus, nullptr, nullptr);
+        orch.setReportUnit(&rp.reportUnit);
 
         auto sendTask = [&orch](const char* msgId, const char* taskName) {
             Json cmd = Json::object();
@@ -1051,7 +1171,7 @@ int main() {
         failEv.channel = 1;
         failEv.presetSn = 2;
         failEv.status = InferenceStatus::ExecutionFailed;   // failedTypeMask=0 -> 整帧不可用
-        OrchMessage failMsg(failEv);
+        OrchMessage failMsg(std::move(failEv));
         orch.handleNow(failMsg);
         check(orch.phase() == InspPhase::DONE && orch.reportCount() == 0 &&
               orch.processedCount() == 0 && orch.progress().skipped == 2,
@@ -1064,8 +1184,9 @@ int main() {
         partEv.presetSn = 2;
         partEv.status = InferenceStatus::PartialFailure;
         partEv.failedTypeMask = 1u << 1;                    // 指针/type1 失败，type2 仍有效
-        OrchMessage partMsg(partEv);
+        OrchMessage partMsg(std::move(partEv));
         orch.handleNow(partMsg);
+        rp.reportUnit.waitIdle(2000);
         check(orch.phase() == InspPhase::DONE && orch.progress().skipped == 1 &&
               orch.processedCount() == 1 && orch.reportCount() == 1,
               "T12.5 PartialFailure skips only failed type1 and still judges type2");
@@ -1073,6 +1194,7 @@ int main() {
         orch.requestStop();
         cap.stop();
         orch.stop();
+        rp.stop();
     }
     {
         // 停止屏障：start 已入队但未处理时 requestStop，旧 start 作废；stop 后新 start 仍可执行。
@@ -1163,11 +1285,15 @@ int main() {
         YyCalibration c2; c2.type = 2; c2.presetSn = 2;
         orch.setCalibration(1, 2, c2);
         BlockingUploader blocking;
-        orch.setImageUploader(&blocking);
         orch.setUploadDefaults("", "");                 // 任务自带 uploadUrl 时即使默认地址为空也要上传
+        ReportPipeline rp;
+        rp.init(rt, &bus, &blocking, nullptr);
+        orch.setReportUnit(&rp.reportUnit);
 
         capUnit.start();
         infUnit.start();
+        rp.uploadWorker.start();
+        rp.reportUnit.start();
         orch.start();
 
         Json sc = Json::object();
@@ -1195,17 +1321,18 @@ int main() {
         }
         check(entered && done && orch.processedCount() == 1 &&
               blocking.completed() == 0 && blocking.lastLen() > 0 &&
-              orch.uploadSuccessCount() == 0,
-              "T12.8 async upload: capture task closes while uploader still blocked; JPEG owns bytes");
+              rp.uploadWorker.successCount() == 0 && raw->pool().inUse() == 0,
+              "T12.8 async upload: capture task closes while uploader blocked; frame released, JPEG owns bytes");
         blocking.release();
-        check(orch.waitUploadsIdle(2000) && blocking.completed() == 1 &&
-              orch.uploadSuccessCount() == 1,
+        check(rp.waitIdle(2000) && blocking.completed() == 1 &&
+              rp.uploadWorker.successCount() == 1,
               "T12.9 upload worker completes later and records success");
 
         orch.requestStop();
         capUnit.stop();
         infUnit.stop();
         orch.stop();
+        rp.stop();
     }
     {
         // 报告 egress 字节预算：16MiB 总预算，超出时淘汰最旧并累计 dropped。
@@ -1295,6 +1422,325 @@ int main() {
         orch.requestStop();
         cap.stop();
         orch.stop();
+    }
+
+    // ============ T13. 架构演进: ReportUnit / UploadWorker / FrameLease ============
+    std::printf("-- T13 ReportUnit + UploadWorker + FrameLease --\n");
+    {
+        // 13.1-13.5 一帧 + 全部业务点：encodeBatch 只调一次、无框点共享 plain、命中点独立画框、
+        //           静默上传共享同一份拷贝的原始 JPEG、帧在处理后释放。
+        FrameBlockPool pool(4, 256);
+        FrameHandle fh;
+        const bool acq = pool.acquire(fh);
+        const std::uint8_t jpeg[] = {0xFF, 0xD8, 0xFF, 0xD9};
+        if (acq) {
+            std::memcpy(pool.map(fh), jpeg, sizeof(jpeg));
+            FrameMeta fm; fm.format = FrameFormat::JPEG; fm.bytesUsed = sizeof(jpeg);
+            fm.width = 2; fm.height = 2; fm.tsMs = 1764490980000LL;
+            pool.setMeta(fh, fm);
+        }
+
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+        MessageBus bus;
+        std::mutex reportsMtx;
+        std::vector<JsonPtr> reports;
+        bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) {
+            std::lock_guard<std::mutex> lk(reportsMtx);
+            reports.push_back(m.payload.json);
+        });
+        RecordingUploader up;
+        CountingBatchEncoder enc;
+        ReportPipeline rp;
+        rp.init(rt, &bus, &up, &enc);
+
+        ReportRequest req;
+        req.meta.taskName = "t13"; req.meta.sipId = "sip"; req.meta.channel = "ch1";
+        req.meta.localChannel = 1; req.meta.presetSn = 2; req.meta.totalPoints = 5;
+        req.meta.alarmUpload = "http://platform.test/report"; req.meta.token = "tok13";
+        req.meta.silentUploadUrl = "http://silent.test/upload";
+        req.frame = FrameLease(&pool, fh);
+
+        ReportPointVerdict p1;
+        p1.busId = 2; p1.name = "p2"; p1.calType = 2;
+        p1.verdict.hasBox = true; p1.verdict.bx1 = 1; p1.verdict.by1 = 2;
+        p1.verdict.bx2 = 3; p1.verdict.by2 = 4; p1.verdict.alarmType = "SwitchValue";
+        p1.verdict.alarmDesc = "hit"; p1.toPlatform = true; p1.platformSeq = 1;
+        req.points.push_back(std::move(p1));
+        for (int seq = 2; seq <= 3; ++seq) {
+            ReportPointVerdict p;
+            p.busId = seq; p.name = "p"; p.calType = 2;
+            p.verdict.alarmType = "SwitchValue"; p.toPlatform = true; p.platformSeq = seq;
+            req.points.push_back(std::move(p));
+        }
+        for (int seq = 4; seq <= 5; ++seq) {
+            ReportPointVerdict p;
+            p.busId = seq; p.name = "p"; p.calType = 2;
+            p.verdict.detected = true; p.verdict.confidence = 0.45f + 0.1f * (seq - 4);
+            p.verdict.alarmDesc = "maybe" + std::to_string(seq);
+            p.toOurs = true; p.silentText = p.verdict.alarmDesc;
+            req.points.push_back(std::move(p));
+        }
+
+        const bool accepted = rp.reportUnit.submit(std::move(req));
+        const bool idle = rp.waitIdle(3000);
+        check(acq && accepted && idle && enc.batchCalls.load() == 1 &&
+              enc.needPlainLast.load() == 1 && enc.boxCountLast.load() == 1,
+              "T13.1 ReportUnit batch-encodes a frame once for all points (1 plain + 1 boxed)");
+        check(reports.size() == 3 && enc.batchCalls.load() == 1,
+              "T13.2 all platform points under the frame share the single encode batch");
+        std::string imgBoxed, imgPlain2, imgPlain3, alarmType;
+        {
+            std::lock_guard<std::mutex> lk(reportsMtx);
+            for (const auto& rep : reports) {
+                const int seq = (*rep)["preset_task_success"].asInt(0);
+                const std::string img = (*rep)["result"][0].at("image").asString("");
+                if (seq == 1) {
+                    imgBoxed = img;
+                    alarmType = (*rep)["result"][0]["alarm_item"][0]["alarm_type"].asString("");
+                }
+                if (seq == 2) imgPlain2 = img;
+                if (seq == 3) imgPlain3 = img;
+            }
+        }
+        check(imgBoxed == "BOX:hit" && imgPlain2 == "PLAIN_IMG" && imgPlain3 == "PLAIN_IMG" &&
+              alarmType == "SwitchValue",
+              "T13.3 boxed point uses cloned canvas, no-box points share one plain base64");
+        check(up.countKind(ImageUploadKind::SILENT) == 2 &&
+              up.findKind(ImageUploadKind::SILENT, 2) != nullptr &&
+              up.findKind(ImageUploadKind::SILENT, 2)->len == sizeof(jpeg) &&
+              up.findKind(ImageUploadKind::SILENT, 2)->resultText == "maybe4",
+              "T13.4 silent uploads share one copied original JPEG without touching frame pool");
+        check(pool.inUse() == 0 && rp.reportUnit.requestsQueued() == 1 &&
+              rp.reportUnit.requestsProcessed() == 1 && rp.reportUnit.requestsDropped() == 0 &&
+              rp.reportUnit.reportsGenerated() == 3 && rp.reportUnit.encodeFailed() == 0 &&
+              rp.reportUnit.uploadRequestsQueued() == 2 &&
+              rp.reportUnit.uploadRequestsRejected() == 0,
+              "T13.5 ReportUnit releases frame early and publishes separate report/upload metrics");
+        rp.stop();
+    }
+    {
+        // 13.6-13.8 ReportUnit 有界队列满时拒绝入队并立即归还该请求的 FrameLease。
+        FrameBlockPool pool(4, 128);
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3568);
+        rt.init(ps);
+        UnitProfile qp = ps.orchestrator;
+        qp.queue.capacity = 1;
+        qp.queue.drop = DropPolicy::REJECT;
+        GatedBatchEncoder gated;
+        ReportUnit ru;
+        ru.configure(qp);
+        ru.init(rt);
+        ru.setImageEncoder(&gated);
+
+        auto makeReq = [&](int seq) {
+            ReportRequest r;
+            r.meta.taskName = "q"; r.meta.sipId = "sip"; r.meta.channel = "ch1";
+            r.meta.presetSn = 2; r.meta.totalPoints = 1; r.meta.alarmUpload = "http://u";
+            FrameHandle h;
+            if (pool.acquire(h)) {
+                const std::uint8_t j[] = {0xFF, 0xD8, 0xFF, 0xD9};
+                std::memcpy(pool.map(h), j, sizeof(j));
+                FrameMeta fm; fm.format = FrameFormat::JPEG; fm.bytesUsed = sizeof(j);
+                fm.tsMs = 1764490980000LL; pool.setMeta(h, fm);
+                r.frame = FrameLease(&pool, h);
+            }
+            ReportPointVerdict v;
+            v.busId = seq; v.name = "p"; v.calType = 2; v.verdict.alarmType = "X";
+            v.toPlatform = true; v.platformSeq = seq;
+            r.points.push_back(std::move(v));
+            return r;
+        };
+
+        const bool ok1 = ru.submit(makeReq(1));
+        const bool entered = gated.waitEntered(2000);
+        const bool ok2 = ru.submit(makeReq(2));
+        const bool ok3 = ru.submit(makeReq(3));
+        check(ok1 && entered && ok2 && !ok3,
+              "T13.6 bounded ReportUnit queue accepts active+1 queued, rejects overflow");
+        check(pool.inUse() == 2,
+              "T13.7 rejected ReportUnit submit releases its frame lease immediately");
+        gated.release();
+        const bool drained = ru.waitIdle(3000);
+        check(drained && pool.inUse() == 0 && ru.requestsQueued() == 2 &&
+              ru.requestsProcessed() == 2 && ru.requestsDropped() == 1 &&
+              ru.pendingCount() == 0,
+              "T13.8 ReportUnit drains queued requests, releases all frames, accounts rejection");
+        ru.stop();
+    }
+    {
+        // 13.9-13.10 Orchestrator 提交 ReportUnit 失败：判定点回滚为 skipped，不虚增 processed/reportCount，帧归还。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3568);
+        rt.init(ps);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c1; c1.type = 1; c1.presetSn = 2;
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 10, c1);
+        orch.setCalibration(1, 11, c2);
+        YyCaptureUnit cap;
+        cap.configure(ps.stream);
+        cap.init(rt);
+        orch.attachInspectionUnits(&cap, nullptr);   // 无 ReportUnit，提交必然失败
+
+        Json cmd = Json::object();
+        cmd["message_id"] = Json("t13-submit");
+        Json tasks = Json::array();
+        Json t = Json::object();
+        t["taskName"] = Json("task"); t["cameraSipId"] = Json("sip");
+        t["cameraChannel"] = Json("ch1"); t["alarmUpload"] = Json("http://u");
+        Json algos = Json::array(); algos.push_back(Json("all")); t["algos"] = algos;
+        Json psArr = Json::array();
+        Json p = Json::object(); p["presetId"] = Json(2); p["presetName"] = Json("p2");
+        psArr.push_back(p); t["presets"] = psArr; tasks.push_back(t); cmd["tasks"] = tasks;
+        CommandMsg cm; cm.topic = topics::kCmdInspection; cm.json = makeJson(std::move(cmd));
+        OrchMessage om(std::move(cm));
+        orch.handleNow(om);
+
+        FrameBlockPool pool(2, 128);
+        FrameHandle h;
+        const bool gotFrame = pool.acquire(h);
+        if (gotFrame) {
+            const std::uint8_t j[] = {0xFF, 0xD8, 0xFF, 0xD9};
+            std::memcpy(pool.map(h), j, sizeof(j));
+            FrameMeta fm; fm.format = FrameFormat::JPEG; fm.bytesUsed = sizeof(j);
+            fm.tsMs = 1764490980000LL; pool.setMeta(h, fm);
+        }
+        RecognizedEvent ev;
+        ev.routeId = "t13-submit#ch1#task"; ev.channel = 1; ev.presetSn = 2;
+        ev.status = InferenceStatus::Success;
+        ev.frame = FrameLease(&pool, h);
+        OrchMessage evMsg(std::move(ev));
+        orch.handleNow(evMsg);
+        check(gotFrame && orch.phase() == InspPhase::DONE && orch.progress().skipped == 2 &&
+              orch.processedCount() == 0 && orch.reportCount() == 0 && pool.inUse() == 0,
+              "T13.9 report submit failure rolls judged points back to skipped and releases frame");
+        orch.requestStop();
+        cap.stop();
+        orch.stop();
+    }
+    {
+        // 13.11-13.13 普通巡检里的 snapshotOnly 点：经 ReportUnit 生成平台 Snapshot 截图报告 + 原图上传一次。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+        MessageBus bus;
+        std::mutex reportsMtx;
+        std::vector<JsonPtr> reports;
+        bus.subscribe(topics::kEvtInspectionReport, [&](const Message& m) {
+            std::lock_guard<std::mutex> lk(reportsMtx);
+            reports.push_back(m.payload.json);
+        });
+        RecordingUploader up;
+        CountingBatchEncoder enc;
+        ReportPipeline rp;
+        rp.init(rt, &bus, &up, &enc);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setReportUnit(&rp.reportUnit);
+        orch.setUploadDefaults("http://inspect.test/upload", "");
+        orch.setChannelMap("ch1", 1);
+        YyCalibration c2; c2.type = 2; c2.presetSn = 2;
+        orch.setCalibration(1, 2, c2);
+        YyCaptureUnit cap;
+        cap.configure(ps.stream);
+        cap.init(rt);
+        orch.attachInspectionUnits(&cap, nullptr);   // 不启动采图, 手动注入 CapturedEvent
+
+        Json cmd = Json::object();
+        cmd["message_id"] = Json("t13-snap");
+        Json tasks = Json::array();
+        Json t = Json::object();
+        t["taskName"] = Json("task"); t["cameraSipId"] = Json("sip");
+        t["cameraChannel"] = Json("ch1"); t["alarmUpload"] = Json("http://platform.test/report");
+        Json algos = Json::array(); algos.push_back(Json("snapshot")); t["algos"] = algos;
+        Json psArr = Json::array();
+        Json p = Json::object(); p["presetId"] = Json(2); p["presetName"] = Json("p2");
+        psArr.push_back(p); t["presets"] = psArr; tasks.push_back(t); cmd["tasks"] = tasks;
+        CommandMsg cm; cm.topic = topics::kCmdInspection; cm.json = makeJson(std::move(cmd));
+        OrchMessage om(std::move(cm));
+        orch.handleNow(om);
+
+        FrameBlockPool pool(2, 256);
+        FrameHandle h;
+        const bool gotFrame = pool.acquire(h);
+        if (gotFrame) {
+            const std::uint8_t j[] = {0xFF, 0xD8, 0xFF, 0xD9};
+            std::memcpy(pool.map(h), j, sizeof(j));
+            FrameMeta fm; fm.format = FrameFormat::JPEG; fm.bytesUsed = sizeof(j);
+            fm.tsMs = 1764490980000LL; pool.setMeta(h, fm);
+        }
+        CapturedEvent cev;
+        cev.routeId = "t13-snap#ch1#task"; cev.channel = 1; cev.presetSn = 2;
+        cev.ok = true; cev.frame = FrameLease(&pool, h);
+        OrchMessage cmsg(std::move(cev));
+        orch.handleNow(cmsg);
+        const bool idle = rp.waitIdle(3000);
+        check(gotFrame && idle && orch.phase() == InspPhase::DONE &&
+              orch.processedCount() == 1 && orch.reportCount() == 1 &&
+              orch.progress().skipped == 0,
+              "T13.10 snapshotOnly point accepted by ReportUnit and closes route");
+        std::string alarmType, img;
+        {
+            std::lock_guard<std::mutex> lk(reportsMtx);
+            if (reports.size() == 1 && (*reports[0])["result"].isArray() &&
+                (*reports[0])["result"].size() > 0) {
+                alarmType = (*reports[0])["result"][0]["alarm_item"][0]["alarm_type"].asString("");
+                img = (*reports[0])["result"][0].at("image").asString("");
+            }
+        }
+        const auto* upRec = up.findKind(ImageUploadKind::INSPECTION, 2);
+        check(reports.size() == 1 && alarmType == "Snapshot" && img == "PLAIN_IMG" &&
+              enc.batchCalls.load() == 1 && enc.needPlainLast.load() == 1 &&
+              enc.boxCountLast.load() == 0 && pool.inUse() == 0,
+              "T13.11 snapshotOnly generates platform screenshot report from one plain encode");
+        check(upRec && upRec->url == "http://inspect.test/upload" &&
+              upRec->len == 4 && up.countKind(ImageUploadKind::INSPECTION) == 1,
+              "T13.12 snapshotOnly uploads frame original once and releases frame lease");
+        orch.requestStop();
+        cap.stop();
+        orch.stop();
+        rp.stop();
+    }
+    {
+        // 13.13-13.14 UploadWorker 生命周期：stop 取消未发队列项、等待在途上传结束、stop 后拒绝新请求。
+        UploadWorker worker;
+        worker.setLimits(1, 1024 * 1024);
+        BlockingUploader blocking;
+        worker.setUploader(&blocking);
+        auto makeUpload = []() {
+            ImageUploadRequest r;
+            const std::uint8_t bytes[16] = {0xFF, 0xD8, 0xFF, 0xD9};
+            r.setJpegCopy(bytes, sizeof(bytes));
+            r.url = "http://upload.test";
+            r.channel = "1"; r.presetSn = 2;
+            return r;
+        };
+        const bool started = worker.start();
+        const bool first = worker.submit(makeUpload());
+        const bool entered = blocking.waitEntered(2000);
+        const bool second = worker.submit(makeUpload());
+        const bool third = worker.submit(makeUpload());
+        check(started && first && entered && second && !third &&
+              worker.droppedCount() == 1 && worker.queuedCount() == 1,
+              "T13.13 UploadWorker bounds queued count and rejects overflow");
+        std::thread stopper([&] { worker.stop(); });
+        const bool cancelled = waitUntil([&] { return worker.droppedCount() == 2; }, 2000);
+        blocking.release();
+        stopper.join();
+        check(cancelled && blocking.completed() == 1 && worker.successCount() == 1 &&
+              worker.droppedCount() == 2 && !worker.submit(makeUpload()),
+              "T13.14 UploadWorker stop cancels queued, joins in-flight, rejects after stop");
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

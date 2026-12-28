@@ -8,16 +8,20 @@
 | 层 | 目录 | 职责 | 关键类型 |
 |---|---|---|---|
 | L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | MQTT 入站、连接/主题鉴权、`YongYaoCodec` 归一、`MessageBus`、egress 邮箱（条数+16MiB 双预算）与 HTTP 出口 | `PresentationLayer`、`MqttEndpoint`、`YongYaoCodec`、`AuthService`、`MessageBus`、`CurlCliImageUploader`、`RecordingImageUploader` |
-| L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告组装 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`InspectionJudge`、`PersonOrchestrator` |
-| L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`RockchipHal` |
+| L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告处理与图片上传 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`ReportUnit`、`UploadWorker`、`InspectionJudge`、`PersonOrchestrator` |
+| L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池与 RAII 帧租约、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`FrameLease`、`RockchipHal` |
 | 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
 | 配置/视觉/模型 | `include/iotbox/config/`、`vision/`、`business/inspection/`、`business/person/` | 统一配置装载、图像编解码/清晰度/ECC/标注、RKNN 模型封装 | `AppConfig`、`ImageCodec`、`RknnInspector`、`PersonInspector` |
 
 分层边界：
 
 - 外部协议只在 L1 归一成 `Message`（`payload.topic` + `payload.json`），经 `MessageBus` 进入 L2。
-- L2 与 L3 之间只通过 `IDevice` / `IFrameSource` 与服务接口交互；帧统一用 `FrameHandle` + `FrameBlockPool`。
-- 外部报告仍走 `MessageBus`（`evt/inspection-report`），由装配根接给 L1 egress 做 HTTP POST；MQTT 只收不发。
+- L2 与 L3 之间只通过 `IDevice` / `IFrameSource` 与服务接口交互；帧统一用 `FrameHandle` + `FrameBlockPool`，跨单元流转用 move-only 的 `FrameLease` 表达单所有权。
+- 巡检链的三个职责边界：
+  - `InspectionOrchestrator`：只负责调度、路线/任务状态、业务判定与收口（`DONE` 判定 + 报告请求是否已被 `ReportUnit` 接收）；不编码、不拷贝图片、不持有上传队列或上传线程。
+  - `ReportUnit`：一次处理「一帧 + 该帧下全部业务点」的值快照 `ReportRequest`；每帧只解码一次（`IReportImageEncoder::encodeBatch`），生成的平台报告 JSON 经 `MessageBus`（`evt/inspection-report`）交装配根给 L1 egress；抓图/silent 原图经 `UploadWorker` 上传。
+  - `UploadWorker`：独立的有界图片上传队列（默认 64 条 / 16MiB）+ 单后台线程，只依赖 core 的 `IImageUploader`，不接触帧池。
+- 外部报告走 `MessageBus`（`evt/inspection-report`），由装配根接给 L1 egress 做 HTTP POST；MQTT 只收不发。图片上传（snapshot/inspection、silent）走 `UploadWorker → IImageUploader`，不占 egress 邮箱。
 - **依赖方向**：`business/` 不 include `presentation/`。业务需要的"投递能力"全部是 core 里的接口——`IMessageBus`（`core/messaging.h`）、`IImageUploader` / `IHttpClient` / `IReportEgress`（`core/egress.h`）；`presentation/` 反向实现它们（`MessageBus`、`CurlCliImageUploader`、`CurlCliHttpClient`、`PresentationLayer`）。只有装配根（`src/apps/inspection_assembly.h`）同时认识两边。
 
 ## 2. 并发模型
@@ -27,7 +31,8 @@
 - 巡检链默认画像：`orchestrator` / `stream`（采图）/ `detect`（推理）均为 `REJECT`，容量分别按消息在途量配置；实时状态类队列保留 `DISCARD_OLDEST`。
 - 基座有两种：
   - `WorkerUnitBase`：队列元素是通用 `Task`/`Message`，用于面向总线的单元（如 `PersonOrchestrator`、`DeviceControlService`）。
-  - `TypedUnitBase<Msg>`：队列元素是强类型结构体，用于巡检内部链（`InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`），不经过 JSON 和话题字符串。
+  - `TypedUnitBase<Msg>`：队列元素是强类型结构体，用于巡检内部链（`InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`ReportUnit`），不经过 JSON 和话题字符串；`post(Msg&&)` 支持 move-only 消息（如携带 `FrameLease` 的 `ReportRequest`）。
+- worker 生命周期收口：`start()/stop()` 在基座内用生命周期锁串行化并幂等，线程创建异常会回收已起线程；析构先 `stop()`（`TypedUnitBase`/`WorkerUnitBase` 基类析构兜底，派生类如 `ReportUnit`/`UploadWorker`/`PersonOrchestrator` 也显式先停线程，避免基类析构阶段访问已销毁成员）。`ReportUnit`/`UploadWorker` 的 stop 语义：等待当前处理/在途上传结束，取消未发队列项并释放其帧/字节，之后拒绝新请求；上传 worker 的 stop 是终态。
 - 队列与线程参数来自 `ResourceProfileSet`（`DefaultProfileProvider` 按平台分档），`RuntimeManager::createQueue<T>()` 是装配期唯一建队列入口。
 
 ## 3. 巡检与图片采集两条业务线
@@ -39,18 +44,18 @@
 3. `parseInspectionBatch()` 把 JSON 校验成 `InspectionBatch`（`taskName` / `cameraSipId` / `cameraChannel` / `alarmUpload` / `algoMask` / `presets`）；字段校验在这里收口。
 4. `beginBatch()` 调 `buildRoute()`：通道必须在 `channelMap_`（`camera.json`）里；按标定表把「预置位 + algo 掩码」展开成 `ChannelRoute.presets[].points[]`。
 5. 每条路线组装 `RunRequest` 投给对应本地通道的 `YyCaptureUnit`；采图单元逐预置位转台/抓图/清晰度重试/ECC。
-6. 采图结果 `CapturedEvent` 回流编排者：
-   - `snapshotOnly` 点：不推理，直接传图（`inspection/upload`），巡检线还会发 `alarm_type="Snapshot"` 的永耀报告；
-   - 普通业务点：投 `InferRequest` 给 `YyInferUnit`。
-7. 推理结果 `RecognizedEvent` 回流（带 `InferenceStatus` / `failedTypeMask`），按标定 ROI 判定并做双阈值分流（见 `message-flow.md`），发永耀报告或上传 silent 检测服务。推理失败（解码/模型缺失/执行失败/部分失败）按失败类型计入 skipped，绝不当成“未检出/读数 0”上报；route 展开前还会用 `IInspector::supportedTypeMask()` 过滤当前实现不具备的标定类型。
-8. 图片上传异步化：`uploadSnapshotFrame` / `uploadSilentResult` 只做 JPEG 自有拷贝并入有界队列（64 条 / 16MiB），由编排者上传 worker 调用 `IImageUploader`；停机时取消未发队列项并 join 在途调用。
-8. 一条路线 `judged + skipped == pointTotal` 时收口，全部路线收口后整单 `DONE`。
+6. 采图结果 `CapturedEvent`（携带 `FrameLease`）回流编排者：
+   - `snapshotOnly` 点：不推理，编排者在锁内按值构造 `ReportRequest`（`uploadOriginal=true`、`captureOnly` 取路线值、`toPlatform=!captureOnly`），解锁后提交 `ReportUnit`；由 `ReportUnit` 统一做原图上传（captureOnly/巡检截图）和 `alarm_type="Snapshot"` 平台报告；
+   - 普通业务点：把帧所有权随 `InferRequest` 投给 `YyInferUnit`；推理队列拒绝则立即归还帧并整组计 skipped。
+7. 推理结果 `RecognizedEvent` 回流（带 `InferenceStatus` / `failedTypeMask` 与 `FrameLease`）：编排者在锁内只完成查路线/标定、逐点判定与双阈值分流、构造值快照 `ReportRequest`（`meta` 值拷贝、点表、`platformSeq` 快照、`silentText`）；解锁后提交 `ReportUnit`，再短暂回锁按提交结果累计 `judged/skipped/processed/reportCount` 并 `markDone`。锁内不做图像编码、网络调用或队列入队。推理失败（解码/模型缺失/执行失败/部分失败）按失败类型计入 skipped，绝不当成“未检出/读数 0”上报；route 展开前还会用 `IInspector::supportedTypeMask()` 过滤当前实现不具备的标定类型。
+8. `ReportUnit` 一次处理一帧的全部业务点：只调用一次 `IReportImageEncoder::encodeBatch`（一帧只解码一次；无框点共享 plain base64，命中点各自 clone 画布画框）；需要原图上传时把 JPEG 复制一份为 `shared_ptr<const vector<uint8_t>>`（多个 silent 点共享），随后立即 `frame.reset()` 归还帧槽；逐点发布 `kEvtInspectionReport` 并把 snapshot/silent 上传交给 `UploadWorker`。无编码能力/编码失败时报告回落占位串并计 `encodeFailed`。
+9. 一条路线 `judged + skipped == pointTotal` 时收口，全部路线收口后整单 `DONE`。`DONE` 只表示判定完成且最终报告请求已被 `ReportUnit` 接收（`reportCount` 统计已交接给 `ReportUnit` 的平台报告点数），不代表网络已送达；一次性入口在 `DONE` 后额外等待 `ReportUnit` 与 `UploadWorker` idle。
 
 ### 3.2 图片采集（`cmd/snapshot`）
 
 - `parseSnapshotBatch()` 只取 `batchId`、首个非空 `taskName`、`uploadUrl`；报文的 `camera_channel` / `preset_list` 不参与执行。
-- `beginSnapshotBatch()` 固定生成「`channelMap_` 全部摄像头 × 该通道标定表里 distinct `presetSn`」的截图路线，`captureOnly=true`：只上传图片（`inspection/upload`），不发判定报告；无标定预置位的通道告警跳过。
-- 与巡检互斥：编排者非空闲时直接丢弃新命令，不打断当前路线。
+- `beginSnapshotBatch()` 固定生成「`channelMap_` 全部摄像头 × 该通道标定表里 distinct `presetSn`」的截图路线，`captureOnly=true`：经与巡检相同的 `CapturedEvent → ReportRequest → ReportUnit → UploadWorker` 路径只上传图片（`inspection/upload`），不发判定报告；无标定预置位的通道告警跳过。
+- `cmd/snapshot` 与巡检互斥：编排者非空闲时直接丢弃新命令，不打断当前路线。Snapshot 点即使来自普通巡检任务（`algo=snapshot` 的非 captureOnly 路线），也由 `ReportUnit` 走同一条路径生成 `Snapshot` 平台报告并上传原图一次。
 
 > 注意：`snapshotOnly` 只表示“这个点不推理”；区分是否发报告看路线级 `ChannelRoute.captureOnly`。
 
@@ -60,8 +65,9 @@
 
 ## 5. 入口与构建目标
 
-- 共享装配：`src/apps/inspection_assembly.{h,cpp}`（config / NVR / Runtime / Orchestrator / Inspector / 采图与推理单元）。图片上传器始终创建（默认 `CurlCliImageUploader`，`dryRun` 为 `RecordingImageUploader`）；干跑报告走 `RecordingHttpClient`；inspector 的能力位传给 orchestrator。
-- `iotbox_inspect` 一次性模式不装载 MQTT 配置（只有 `--mqtt` 才连接 broker）；`--task` 接受原始事件或已归一 cmd JSON，并识别归一 snapshot（含 `uploadUrl`、无 `presets/alarmUpload`）；等待按预置位预算 + 无进展看门狗，退出码看终态/processed/skipped/aborted，不再看 reportCount。关闭顺序：停入站 → 取消任务并停采图/推理 → 停编排者/上传 worker → 排空 egress → 停设备。
+- 共享装配：`src/apps/inspection_assembly.{h,cpp}`（config / NVR / Runtime / Orchestrator / Inspector / 采图与推理单元 / `ReportUnit` / `UploadWorker`）。`ReportUnit` 复用 `orchestrator` 档位（单线程、REJECT），装配根把它接到 `MessageBus`、`UploadWorker`、`InspectionOrchestrator`（`setReportUnit`）；`UploadWorker` 始终注入图片上传器（默认 `CurlCliImageUploader`，`dryRun` 为 `RecordingImageUploader`）；干跑报告走 `RecordingHttpClient`；inspector 的能力位传给 orchestrator。成员声明顺序保证 `reportUnit` 先于 `uploadWorker` 析构。
+- `iotbox_inspect` 一次性模式不装载 MQTT 配置（只有 `--mqtt` 才连接 broker）；`--task` 接受原始事件或已归一 cmd JSON，并识别归一 snapshot（含 `uploadUrl`、无 `presets/alarmUpload`）；等待按预置位预算 + 无进展看门狗，退出码看终态/processed/skipped/aborted，不再看 reportCount。`DONE` 后依次等待 `reportUnit.waitIdle(5000)`、`uploadWorker.waitIdle(5000)`；日志分别打印编排者进度、ReportUnit 队列/生成/编码失败/上传交接统计、UploadWorker 队列/成功/失败/丢弃统计。关闭顺序：停入站 → 取消任务并停采图/推理 → 停编排者 → 停 ReportUnit（处理当前项并归还队列残留帧）→ 停 UploadWorker（取消未发上传、join 在途）→ 排空 egress → 停设备。
+- `iotbox_lab` 与 `iotbox_replay` 同样装配并启动 `UploadWorker`/`ReportUnit`，`DONE` 后等待两者 idle，关闭顺序与 `iotbox_inspect` 一致；`iotbox_replay` 的 `ReportUnit` 挂真实 `ReportImageEncoder`（一次 `encodeBatch`）并把报告发布到 `MessageBus`。
 - `iotbox_replay` 生成的新协议任务带 `algos`：默认每物理预置位一条单预置位任务（只带该位第一个可用业务点类型），`IOTBOX_REPLAY_ALL=1` 每通道一条任务（全部点类型并集）。
 - 可执行目标：`iotbox_inspect`（生产常驻/一次性）、`iotbox_lab`（单通道实验）、`iotbox_shots`（预置位抓图）、`iotbox_config_dump`、`iotbox_replay`、`iotbox_offset_probe`、`iotbox_person_main`、`iotbox_person_probe`、`yongyao_test`。
 - 构建/运行命令见 [运行手册.md](../运行手册.md)，配置键见 [app_config.md](../app_config.md)。

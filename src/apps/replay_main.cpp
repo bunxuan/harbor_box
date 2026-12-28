@@ -233,10 +233,17 @@ int main(int argc, char** argv) {
     rt.init(ps);
 
     MessageBus bus;
+    UploadWorker uploadWorker;
+    ReportUnit reportUnit;
     InspectionOrchestrator orch;
     orch.configure(ps.orchestrator);
     orch.init(rt);
     orch.attach(rt, &devices, &bus, &control);
+    reportUnit.configure(ps.orchestrator);
+    reportUnit.init(rt);
+    reportUnit.attachBus(&bus);
+    reportUnit.attachUploadWorker(&uploadWorker);
+    orch.setReportUnit(&reportUnit);
     orch.setReportToken("replay");
 
     for (auto& kv : plans) {
@@ -320,7 +327,7 @@ int main(int argc, char** argv) {
     // 共享同一个 ReplayNvrDevice/FrameBlockPool（设备内部 current_[channel] 已按通道隔离）。
     EccOffsetEstimator offsetEstimator;
     ReportImageEncoder imageEncoder;         // 报告配图: 与生产同口径出真图, 便于验证 image 字段
-    orch.setImageEncoder(&imageEncoder);
+    reportUnit.setImageEncoder(&imageEncoder);
     int maxLocal = 1;
     for (const auto& ch : chosen) maxLocal = std::max(maxLocal, localChannelOf(ch.first, cameraMap));
     std::vector<std::unique_ptr<YyCaptureUnit>> caps;
@@ -361,6 +368,8 @@ int main(int argc, char** argv) {
 
     for (auto& c : caps) c->start();
     inf.start();
+    uploadWorker.start();
+    reportUnit.start();
     orch.start();
 
     // —— 生成归一 cmd JSON；只包含真实有图的 预置位/业务点 ——
@@ -495,14 +504,21 @@ int main(int argc, char** argv) {
     }
     const auto t1 = std::chrono::steady_clock::now();
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    if (orch.phase() == InspPhase::DONE) {
+        reportUnit.waitIdle(5000);
+        uploadWorker.waitIdle(5000);
+    }
 
     std::printf("[replay] phase=%d reports=%zu processed=%zu aborted=%zu elapsed=%lldms\n",
                 static_cast<int>(orch.phase()), reports, orch.processedCount(),
                 orch.abortedCount(), ms);
 
-    orch.stop();
+    orch.requestStop();
     for (auto& c : caps) c->stop();
     inf.stop();
+    orch.stop();
+    reportUnit.stop();
+    uploadWorker.stop();
     cam->close();
     return reports > 0 ? 0 : 8;
 }

@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "iotbox/core/common.h"
@@ -113,15 +114,17 @@ public:
 
     void configure(const UnitProfile& p) { profile_ = p; }
 
-    void init(RuntimeManager& rt) {                          // 建输入队列(MPMC BoundedQueue)
-        input_ = rt.createQueue<Msg>(profile_.queue);
-        threads_ = profile_.thread.initThreads ? profile_.thread.initThreads : 1u;
-    }
+    void init(RuntimeManager& rt);                           // 建输入队列(MPMC BoundedQueue)；定义见 RuntimeManager 之后
 
-    int post(const Msg& m) {                                 // 拷贝入队(生产者侧)
-        if (!input_) return -1;
-        Msg copy = m;
-        return input_->tryPush(std::move(copy)) ? 0 : -1;   // -1 表示满且策略拒绝入队(背压)
+    int post(const Msg& m) {                                 // 拷贝入队(生产者侧; 仅可拷贝消息类型可用)
+        if constexpr (std::is_copy_constructible_v<Msg>) {
+            if (!input_) return -1;
+            Msg copy = m;
+            return input_->tryPush(std::move(copy)) ? 0 : -1; // -1 表示满且策略拒绝入队(背压)
+        } else {
+            (void)m;
+            return -1;
+        }
     }
 
     int post(Msg&& m) {                                      // 移动入队(生产者不再需要 m 时)
@@ -132,16 +135,29 @@ public:
     int start() {                                            // 起 threads_ 条线程(幂等)
         std::lock_guard<std::mutex> g(poolMtx_);
         if (!pool_.empty()) return static_cast<int>(pool_.size());
-        running_.store(true);
-        for (std::uint32_t i = 0; i < threads_; ++i)
-            pool_.emplace_back(&TypedUnitBase::runLoop, this);
+        running_.store(true, std::memory_order_release);
+        try {
+            for (std::uint32_t i = 0; i < threads_; ++i)
+                pool_.emplace_back(&TypedUnitBase::runLoop, this);
+        } catch (...) {
+            // 线程创建失败: 回收已起线程, 不让半启动状态挂在对象上。
+            running_.store(false, std::memory_order_release);
+            for (auto& th : pool_) if (th.joinable()) th.join();
+            pool_.clear();
+            return -1;
+        }
         return static_cast<int>(threads_);
     }
 
-    void stop() {                                            // 置停止标志并 join
-        running_.store(false);
+    virtual void stop() {                                    // 置停止标志并 join(幂等)
         std::lock_guard<std::mutex> g(poolMtx_);
-        for (auto& th : pool_) if (th.joinable()) th.join();
+        running_.store(false, std::memory_order_release);
+        for (auto& th : pool_) {
+            if (!th.joinable()) continue;
+            // 正常由外部/析构线程 stop；若在工作线程自调用，只能 detach，避免 join 自己死锁。
+            if (th.get_id() == std::this_thread::get_id()) th.detach();
+            else th.join();
+        }
         pool_.clear();
     }
 
@@ -183,6 +199,12 @@ public:
 private:
     ResourceProfileSet profiles_{};
 };
+
+template <class Msg>
+void TypedUnitBase<Msg>::init(RuntimeManager& rt) {
+    input_ = rt.createQueue<Msg>(profile_.queue);
+    threads_ = profile_.thread.initThreads ? profile_.thread.initThreads : 1u;
+}
 
 } // namespace iotbox
 

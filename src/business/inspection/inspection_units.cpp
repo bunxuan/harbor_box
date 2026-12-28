@@ -80,26 +80,22 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
         if (!cam_->snapshot(channel, cfg_.captureWidth, cfg_.captureHeight, oc.meta, fh)) {
             continue;
         }
-        if (isCancelled()) {
-            if (fh && pool_) pool_->release(fh);
-            return oc;
-        }
+        // snapshot 成功即包成 FrameLease：取消/重拍/返回失败都由 RAII 自动归池。
+        FrameLease lease(pool_, fh);
+        if (isCancelled()) return oc;
         // 清晰度: 真机设备侧拿不到, 由 vision 层按 Python get_img_clarity 口径补算
         //   (灰度 -> 四边各去 20% -> Laplacian(CV_64F).var())，门限仍是 cfg.clarityThreshold。
         if (clarity_ && pool_ && cfg_.clarityThreshold > 0.f) {
             float score = oc.meta.clarity;
-            if (clarity_->estimate(fh, *pool_, score)) oc.meta.clarity = score;
+            if (clarity_->estimate(lease.handle(), *pool_, score)) oc.meta.clarity = score;
         }
         // 同 Python: 第 maxRetries 次仍糊也照用（不丢点），只在中间轮次重拍。
         if (oc.meta.clarity >= cfg_.clarityThreshold || attempt == cfg_.maxRetries) {
-            if (isCancelled()) {
-                if (fh && pool_) pool_->release(fh);
-                return oc;
-            }
+            if (isCancelled()) return oc;
             // 标准图 ECC 偏移：抓到清晰帧后算一次，写回 meta 供 judge 扣减。
             if (offset_ && !standardImagePath.empty()) {
                 float dx = 0.f, dy = 0.f;
-                if (offset_->estimate(fh, *pool_, standardImagePath, dx, dy)) {
+                if (offset_->estimate(lease.handle(), *pool_, standardImagePath, dx, dy)) {
                     oc.meta.dx = dx;
                     oc.meta.dy = dy;
                 } else {
@@ -107,11 +103,8 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
                     oc.meta.dy = 0.f;
                 }
             }
-            if (isCancelled()) {
-                if (fh && pool_) pool_->release(fh);
-                return oc;
-            }
-            oc.frame = fh;
+            if (isCancelled()) return oc;
+            oc.frame = std::move(lease);   // 帧所有权交给调用方；lease 析构不再释放
             oc.ok = true;
             ++captured_;
             if (oc.meta.clarity < cfg_.clarityThreshold)
@@ -121,7 +114,7 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
             logResult(true);
             return oc;
         }
-        if (pool_) pool_->release(fh);                            // 模糊帧归池, 再拍
+        // 模糊帧：lease 离开本次循环自动归池, 再拍。
     }
     logResult(false);
     return oc;
@@ -207,11 +200,11 @@ static std::string pointsSpan(const std::vector<InspectionPoint>& points) {
     return out;
 }
 
-// 一帧的移交只有一次机会: 句柄随 CapturedEvent 转交编排者, 队列满/拒绝则当场归池。
+// 一帧的移交只有一次机会: 所有权随 CapturedEvent 转交编排者, 队列拒绝时事件析构自动归池。
 //   不带 points: 点表留在编排者自己的 ChannelRoute 里, 这条事件只描述"哪个位、拍成没、偏多少"。
-static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
+static void emitCaptured(InspectionOrchestrator* orch,
                          const std::string& routeId, int ch, int sn,
-                         const CaptureOutcome& out) {
+                         CaptureOutcome& out) {
     CapturedEvent ev;
     ev.routeId  = routeId;
     ev.channel  = ch;
@@ -221,10 +214,9 @@ static void emitCaptured(InspectionOrchestrator* orch, FrameBlockPool* pool,
     ev.clarity  = out.meta.clarity;
     ev.dx       = out.meta.dx;
     ev.dy       = out.meta.dy;
-    if (out.ok) ev.frame = out.frame;
+    ev.frame    = std::move(out.frame);   // 所有权移动；失败时为空 lease
     const int posted = orch ? orch->post(OrchMessage(std::move(ev))) : -1;
     if (posted != 0) {
-        if (out.ok && pool) pool->release(out.frame);   // 队列满/无编排者: 归还句柄
         if (orch) orch->onCapturedDropped(routeId, sn); // 明确收口，避免路线永远等不到该点
     }
 }
@@ -253,13 +245,10 @@ void YyCaptureUnit::doRun(const RunRequest& req) {
                    i + 1, presets.size(), sn, nPts, pointsSpan(g.points).c_str());
         served += nPts;
 
-        const auto out = capturer_.capturePreset(ch, sn, g.standardImg, cancelled);
-        if (cancelled()) {
-            if (out.ok && pool_) pool_->release(out.frame);   // 取消时归还已抓到的帧
-            break;
-        }
+        CaptureOutcome out = capturer_.capturePreset(ch, sn, g.standardImg, cancelled);
+        if (cancelled()) break;   // out.frame 随局部变量析构自动归池
         if (out.ok) ++captured_;
-        emitCaptured(orch_, pool_, routeId, ch, sn, out);
+        emitCaptured(orch_, routeId, ch, sn, out);
     }
     logx::info("capture", "route %s: %zu preset(s) -> service %zu point(s)",
                routeId.c_str(), i, served);
@@ -277,7 +266,7 @@ void YyInferUnit::init(RuntimeManager& rt) {
         input_->setDiscardHook([this](InferRequest& r) {
             const std::string routeId = r.routeId;
             const int sn = r.presetSn;
-            if (r.frame && pool_) pool_->release(r.frame);
+            r.frame.reset();
             if (orch_) orch_->onRecognizedDropped(routeId, sn);
         });
     }
@@ -288,7 +277,7 @@ void YyInferUnit::stop() {
     if (!input_) return;
     InferRequest r;
     while (input_->waitPop(r, 0)) {
-        if (r.frame && pool_) pool_->release(r.frame);
+        r.frame.reset();
         if (orch_) orch_->onRecognizedDropped(r.routeId, r.presetSn);
     }
 }
@@ -300,15 +289,12 @@ void YyInferUnit::attach(FrameBlockPool* pool, IInspector* insp, InspectionOrche
 }
 
 void YyInferUnit::handleNow(InferRequest& req) {
-    const FrameHandle fh = req.frame;
-
     InferenceResult result;
-    if (inspector_ && pool_ && fh) {
-        result = inspector_->recognize(req.channel, req.presetSn, fh, *pool_);
+    if (inspector_ && pool_ && req.frame) {
+        result = inspector_->recognize(req.channel, req.presetSn, req.frame.handle(), *pool_);
     } else {
         result.status = InferenceStatus::ModelUnavailable;   // 无 inspector/帧: 明确失败，不伪装未检出
     }
-    // 帧不在这里归还: 报告要画框出图, 句柄随 RecognizedEvent 转交编排者, 由它统一 release。
 
     // 识别框保持原始(抓图域)坐标: 偏移只在 judge 里扣一次, 避免双重平移
     RecognizedEvent ev;
@@ -317,7 +303,7 @@ void YyInferUnit::handleNow(InferRequest& req) {
     ev.presetSn = req.presetSn;
     ev.dx       = req.dx;
     ev.dy       = req.dy;
-    ev.frame    = fh;
+    ev.frame    = std::move(req.frame);   // 帧所有权转交编排者 -> ReportUnit，处理完自动归池
     ev.status   = result.status;
     ev.failedTypeMask = result.failedTypeMask;
     ev.recs     = std::move(result.recs);
@@ -325,12 +311,11 @@ void YyInferUnit::handleNow(InferRequest& req) {
     if (orch_) {
         const int posted = orch_->post(OrchMessage(std::move(ev)));
         if (posted != 0) {
-            if (fh && pool_) pool_->release(fh);   // 编排者队列满/拒绝: 自己归还
-            orch_->onRecognizedDropped(req.routeId, req.presetSn);   // 明确收口
+            ev.frame.reset();                  // 队列满/拒绝: 立即归还帧
+            orch_->onRecognizedDropped(ev.routeId, ev.presetSn);   // 明确收口
         }
-    } else if (fh && pool_) {
-        pool_->release(fh);
     }
+    // orch_ 为空时 ev 析构自动归还帧。
 }
 
 } // namespace iotbox

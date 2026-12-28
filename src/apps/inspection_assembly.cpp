@@ -136,6 +136,12 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
     orch.configure(ps.orchestrator);
     orch.init(rt);
     orch.attach(rt, &devices, &bus, &control);
+    // 报告单元复用编排者档位(单线程、REJECT)；报告请求带帧所有权，不静默丢。
+    reportUnit.configure(ps.orchestrator);
+    reportUnit.init(rt);
+    reportUnit.attachBus(&bus);
+    reportUnit.attachUploadWorker(&uploadWorker);
+    orch.setReportUnit(&reportUnit);
     orch.setReportToken(opt.reportToken.empty() ? cfg.token : opt.reportToken);
     orch.setStandardRoot(cfg.standardRoot);
     for (const auto& kv : cfg.cameraChannels) orch.setChannelMap(kv.first, kv.second);
@@ -265,7 +271,7 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
     //    一个执行器两个出口：任务没带 upload_url 时按接口形态回落下面两个默认地址。
     if (opt.dryRun) uploader.reset(new RecordingImageUploader());
     else            uploader.reset(new CurlCliImageUploader());
-    orch.setImageUploader(uploader.get());
+    uploadWorker.setUploader(uploader.get());
     orch.setUploadDefaults(cfg.snapshotUploadUrl, cfg.silentUploadUrl);
     logx::info("", "[assembly] image upload=%s inspection=%s silent=%s",
                opt.dryRun ? "recording" : "curl",

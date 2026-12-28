@@ -117,9 +117,9 @@ int main(int argc, char** argv) {
 
     logx::info("", "[inspect] mqtt topic=%s, model platform=%s",
                cfg.mqttTopic.c_str(), cfg.platform.c_str());
-    // 报告配图能力由入口挂上（lab 只打印，不需要）
+    // 报告配图能力由入口挂给 ReportUnit（lab 只打印，不需要）
 #ifdef IOTBOX_ASSEMBLY_WITH_ECC
-    orch.setImageEncoder(&a.reportImage);
+    a.reportUnit.setImageEncoder(&a.reportImage);
 #endif
 
     // —— 6) L1/IPC：任务 JSON 走 YongYaoCodec；报告走 HTTP egress ——
@@ -208,6 +208,8 @@ int main(int argc, char** argv) {
 
     for (auto& c : a.caps) c->start();
     a.inf->start();
+    a.uploadWorker.start();
+    a.reportUnit.start();
     orch.start();
     layer.start();
     if (cmd.payload.json) bus.publish(cmd);
@@ -262,10 +264,15 @@ int main(int argc, char** argv) {
         }
         const InspectionProgress p = orch.progress();
         if (p.phase == InspPhase::DONE) {
-            // 正常完成后给异步图片上传旁路一点时间排空；超时则停机时取消剩余项。
-            if (!orch.waitUploadsIdle(5000)) {
+            // DONE 只表示判定完成且报告任务已交给 ReportUnit；一次性入口退出前等待
+            //   ReportUnit 编完/发完平台报告，再等图片上传队列排空（超时则停机时取消剩余项）。
+            if (!a.reportUnit.waitIdle(5000)) {
+                logx::warn("", "[inspect] report unit still busy before shutdown: pending=%zu\n",
+                           a.reportUnit.pendingCount());
+            }
+            if (!a.uploadWorker.waitIdle(5000)) {
                 logx::warn("", "[inspect] image upload still busy before shutdown: queued=%zu bytes=%zu\n",
-                           orch.uploadQueuedCount(), orch.uploadQueuedBytes());
+                           a.uploadWorker.queuedCount(), a.uploadWorker.queuedBytes());
             }
         }
     }
@@ -274,9 +281,14 @@ int main(int argc, char** argv) {
     logx::info("", "[inspect] phase=%d total=%zu processed=%zu skipped=%zu reports=%zu aborted=%zu\n",
                 static_cast<int>(finalP.phase), finalP.total, finalP.processed,
                 finalP.skipped, finalP.reports, finalP.aborted);
+    logx::info("", "[inspect] report unit req(queued/processed/dropped)=%zu/%zu/%zu generated=%zu encodeFailed=%zu uploadReq(queued/rejected)=%zu/%zu\n",
+                a.reportUnit.requestsQueued(), a.reportUnit.requestsProcessed(),
+                a.reportUnit.requestsDropped(), a.reportUnit.reportsGenerated(),
+                a.reportUnit.encodeFailed(), a.reportUnit.uploadRequestsQueued(),
+                a.reportUnit.uploadRequestsRejected());
     logx::info("", "[inspect] uploads queued/ok/failed/dropped=%zu/%zu/%zu/%zu\n",
-                orch.uploadQueuedCount(), orch.uploadSuccessCount(),
-                orch.uploadFailureCount(), orch.uploadDroppedCount());
+                a.uploadWorker.queuedCount(), a.uploadWorker.successCount(),
+                a.uploadWorker.failureCount(), a.uploadWorker.droppedCount());
     int exitCode = 0;
     if (!mqttMode) {
         // 成功判据：正常终态、确实完成过判定/截图，且无失败跳过/中止；超时或空跑均视为失败。
@@ -286,13 +298,16 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 关闭顺序：先停入站(MQTT)，保留 egress 排空最终报告；再取消当前任务并停生产事件的单元，
-    //   最后停编排者/排空 egress/停设备；避免先停 egress 导致最终报告发不出。
+    // 关闭顺序：停入站(MQTT) -> 取消任务 -> 停采图/推理(不再产生新事件) -> 停编排者(排空输入) ->
+    //   停 ReportUnit(处理当前并取消/归还残留帧) -> 停 UploadWorker -> 排空 egress -> 停设备/释放帧池。
+    //   两条出口都晚于生产者停止，避免最终报告/图片在停机路上被截断。
     layer.stopInbound();
     orch.requestStop();
     for (auto& c : a.caps) c->stop();
     a.inf->stop();
     orch.stop();
+    a.reportUnit.stop();
+    a.uploadWorker.stop();
     layer.stop();
     devices.stopAll();
     if (dryRun) {

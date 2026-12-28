@@ -41,6 +41,8 @@ add_library(iotbox STATIC
     src/business/inspection/inspection_route.cpp
     src/business/inspection/inspection_events.cpp
     src/business/inspection/inspection_units.cpp
+    src/business/inspection/report_unit.cpp
+    src/business/inspection/upload_worker.cpp
 )
 target_include_directories(iotbox PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(iotbox PUBLIC Threads::Threads)

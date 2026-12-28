@@ -118,7 +118,9 @@ std::vector<PersonAlarm> splitAlarms(const std::vector<PersonDetection>& dets,
 } // namespace
 
 PersonOrchestrator::PersonOrchestrator() = default;
-PersonOrchestrator::~PersonOrchestrator() = default;
+PersonOrchestrator::~PersonOrchestrator() {
+    stop();   // 先停工作线程并 join，再析构 inspector_/dev_ 等成员，避免基类析构阶段访问已销毁成员
+}
 
 bool PersonOrchestrator::open(const PersonOptions& o, std::string& err) {
     opt_ = o;

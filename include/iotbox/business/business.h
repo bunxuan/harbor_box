@@ -4,10 +4,10 @@
 // 策略与机制分离：InspectionOrchestrator 只决定"做什么"(走到哪、看哪、何时判定),
 //   DeviceControlService 与各 IDevice 只负责"怎么做"。
 //
-// 帧的跨单元流转：Task(Message) 里只带 8 字节 FrameHandle；帧本体始终在 L3 帧池。
-//   引用纪律(demo 采用): 生产者 grab(refs=1) -> retain 后入队再 release 本地句柄
-//   (refs 仍=1, 交给队列的消费者) -> 消费者用完 release(refs=0 回池)。
-//   多消费者共享同一帧则各自 retain/release(见《交互下钻设计.md》§1)。
+// 帧的跨单元流转：Task(Message) 里只带 FrameLease（内部是 8 字节 FrameHandle + 池指针）。
+//   帧本体始终在 L3 帧池；所有权随消息移动（std::move），析构自动 release，避免手工漏放/双重释放。
+//   引用纪律: 生产者 acquire 得到 refs=1 -> 包成 FrameLease 随事件/请求转移 ->
+//   消费方用完自动归还；需要多消费者时再显式 retain + 新 lease。
 #ifndef IOTBOX_BUSINESS_H
 #define IOTBOX_BUSINESS_H
 
@@ -33,6 +33,7 @@
 #include "iotbox/core/messaging.h"   // IMessageBus: 业务只依赖"投递能力", 不依赖 presentation
 #include "iotbox/business/inspection_judge.h"   // 巡检判定/推理接口(仅依赖 driver/json)
 #include "iotbox/business/inspection_flow.h"    // 检查业务强类型契约(任务模型 + 单元间消息)
+#include "iotbox/business/report_unit.h"        // ReportRequest / ReportUnit / UploadWorker
 
 namespace iotbox {
 
@@ -77,7 +78,7 @@ struct InspectionProgress {
     std::size_t judged = 0;      // 当前批次已判/已截图点数
     std::size_t skipped = 0;     // 当前批次采图失败/推理失败/队列拒绝跳过点数
     std::size_t processed = 0;   // 累计已处理点数
-    std::size_t reports = 0;     // 累计平台报告数
+    std::size_t reports = 0;     // 已交接给 ReportUnit 的平台报告点数(不代表网络送达)
     std::size_t aborted = 0;     // 累计中止点数
 };
 
@@ -86,7 +87,6 @@ struct InspectionProgress {
 class DeviceControlService;
 class YyCaptureUnit;
 class YyInferUnit;
-class IReportImageEncoder;   // 定义在下方(纯接口), 编排者只持指针
 class IClarityEstimator;
 
 // ————————————————————————————————————————————————
@@ -100,15 +100,17 @@ public:
     InspectionOrchestrator();
     ~InspectionOrchestrator() override;
     UnitId id() const { return id_; }
-    void   init(RuntimeManager& rt);                      // 建输入队列(丢弃识别事件时归还帧)
-    void   start();                                       // 起收件箱线程 + 异步图片上传线程
-    void   stop();                                        // 停止并排空收件箱/上传线程
+    void   init(RuntimeManager& rt);                      // 建输入队列(丢弃识别事件时自动归还帧)
+    void   start();                                       // 起收件箱线程
+    void   stop();                                        // 停止并排空收件箱(残留 FrameLease 自动归还)
     void   handleNow(OrchMessage& m);                     // 总线命令 / 采图回流 / 识别回流
     void   submit(const Message& m);                      // 总线订阅适配: Message -> CommandMsg 入队
 
     // 装配期依赖注入(显式布线, 便于阅读依赖方向)
     void attach(RuntimeManager& rt, DeviceManager* dev, IMessageBus* bus,
                 DeviceControlService* control);
+    // 报告处理单元由装配根注入；Orchestrator 只提交值快照，不做配图/编码/网络上传。
+    void setReportUnit(ReportUnit* reportUnit) { reportUnit_ = reportUnit; }
 
     // —— 归一 JSON -> 强类型业务模型(纯结构校验, 不依赖标定表; 解析不过返回 false) ——
     //   容错口径与旧实现一致: 个别 task/preset 字段无效只告警跳过该项, 不丢弃整批。
@@ -125,12 +127,9 @@ public:
     void setStandardRoot(const std::string& root) { standardRoot_ = root; }
     void setChannelMap(const std::string& businessChannel, int localChannel);  // camera.json 映射
     void setReportToken(const std::string& t) { reportToken_ = t; }
-    void setImageEncoder(IReportImageEncoder* e) { imageEncoder_ = e; }        // 报告配图(可空)
     // 当前推理实现支持的标定类型位(bit n = type n)；默认全支持，装配根接 inspector 能力后覆盖。
     void setSupportedTypes(unsigned mask) { supportedTypes_ = mask; }
     unsigned supportedTypes() const { return supportedTypes_; }
-    // Snapshot 抓图上传(可空: 空则只出报告不传图)
-    void setImageUploader(IImageUploader* u) { uploader_ = u; }
     // 两个上传口的默认地址(config.json)；任务里的 upload_url 优先
     void setUploadDefaults(const std::string& inspectionUrl, const std::string& silentUrl) {
         snapshotUploadUrl_ = inspectionUrl;
@@ -155,14 +154,6 @@ public:
     void onCapturedDropped(const std::string& routeId, int presetSn);
     void onRecognizedDropped(const std::string& routeId, int presetSn);
     void onRouteDropped(const std::string& routeId);
-
-    // 异步图片上传观测
-    std::size_t uploadQueuedCount()   const { return uploadQueued_.load(); }
-    std::size_t uploadSuccessCount()  const { return uploadOk_.load(); }
-    std::size_t uploadFailureCount()  const { return uploadFailed_.load(); }
-    std::size_t uploadDroppedCount()  const { return uploadDropped_.load(); }
-    std::size_t uploadQueuedBytes()   const { std::lock_guard<std::mutex> g(uploadMtx_); return uploadBytes_; }
-    bool waitUploadsIdle(int timeoutMs);                  // 等队列清空且无在途上传（超时返回 false）
 private:
     struct ChannelRoute;                                   // 前向声明(方法签名先引用)
     struct RouteContext;
@@ -171,17 +162,16 @@ private:
     //   采图不再"一步一乒乓": 编排者投一条路线即返回, 事件只用于判定/计数/上报。
     void beginBatch(const InspectionBatch& batch);        // 强类型批次 -> N 条 ChannelRoute 并下发
     bool dispatchRoute(ChannelRoute& r);                  // 按 localChannel 投给对应采图单元
-    void onCaptured(CapturedEvent& ev);                   // 收到帧 -> 投推理; 失败则计 skipped
-    void onRecognized(RecognizedEvent& ev);               // 收到识别 -> 判定 -> 上报 -> 计数
+    void onCaptured(CapturedEvent& ev);                   // 收到帧 -> 截图/推理分流
+    void onRecognized(RecognizedEvent& ev);               // 收到识别 -> 锁内判定构造值快照 -> 解锁提交 ReportUnit
     void markDone(const std::string& routeId);            // 该 route 的 judged+skipped 到齐?
     void abortRoutes();                                   // 停止/换批: 递增 monotonic epoch 并清路线
     void requestStopUpTo(std::uint64_t seq);              // 停止屏障: 忽略 <= seq 的未执行开始命令
     void skipPresetLocked(RouteContext* st, int presetSn, const char* reason);
     void drainInputQueue();                               // 停机后清收件箱并归还残留帧
-    void startUploadWorker();
-    void stopUploadWorker();
-    void uploadLoop();
-    bool enqueueImageUpload(ImageUploadRequest&& req);
+    // 提交 ReportUnit 成功后按结果提交计数；提交失败则把本批判定点计为 skipped（已释放帧）。
+    void commitReportOutcomeLocked(const std::string& routeId, std::size_t skippedNow,
+                                   std::size_t judgedNow, std::size_t reportNow, bool submitted);
 
     // —— 任务状态(固化快照, 运行期不再读 payload) ——
     // 两级结构: 物理预置位(要转台/抓图/ECC/推理各一次) -> 其下的业务算法点(逐点判定+上报)。
@@ -205,22 +195,6 @@ private:
 
     // 按 presetSn 取回本单元自己的点表: 事件里不再透传 points, 判定侧从这里取。
     static const InspectionPreset* findPreset(const ChannelRoute& route, int presetSn);
-
-    // 截图点(InspectionPoint::snapshotOnly)的上报收口: 不判定、不出框, 只挂整帧原图。
-    //   plainB64 由调用方编一次后共用(同一预置位多个点不重复编码)。
-    void emitSnapshotPoint(RouteContext& st, int sn, const InspectionPoint& pt,
-                           const std::string& plainB64, bool uploaded);
-
-    // 把一个预置位的整帧 JPEG 传到检测服务(inspection/upload, Snapshot 专用); 无 uploader 时是空操作。
-    // 返回是否真正 2xx 上传成功：传图不参与判定，只用于日志准确表达结果。
-    // url: 出口地址(任务级优先, 已由调用方回落成 config 默认); 空 = 不发。
-    bool uploadSnapshotFrame(const FrameHandle& fh, int channel, int presetSn,
-                             const std::string& url);
-
-    // 静默检测结果上传(silent/upload): 判定置信度落在 [low, ...) 的结果传给我们自己的检测服务,
-    //   带原图 + result_text + confidence。出口固定用 config 的 silent_upload_url。
-    void uploadSilentResult(const FrameHandle& fh, int channel, int presetSn,
-                            const std::string& resultText, float confidence);
 
     // 图片采集(/snapshot_task_config)：固定拍"全部摄像头 × 各自全部预置位"（预置位表取标定里的
     //   distinct presetSn），每个预置位一个截图点；只传图、不出判定报告；忙时直接丢弃。
@@ -250,10 +224,8 @@ private:
     // —— 判定与观测 ——
     std::map<int, YyCaptureUnit*> captureUnits_;   // 本地通道 -> 采图单元
     YyInferUnit*   inferUnit_ = nullptr;   // 推理单元: IInspector(仿真 Mock/真机 RKNN)
-    FrameBlockPool* framePool_ = nullptr;  // 帧池(从推理单元取, 仅用于释放陈旧帧)
+    ReportUnit*    reportUnit_ = nullptr;  // 报告处理单元(装配根注入; 提交值快照)
     InspectionJudge judge_;                // 判定: 距离匹配/直判/读数换算(无状态纯函数)
-    IReportImageEncoder* imageEncoder_ = nullptr;   // 报告配图: 空则 image 回落占位串
-    IImageUploader*      uploader_ = nullptr;       // Snapshot 抓图上传: 空则只出报告不传图
     std::string          snapshotUploadUrl_;        // 采集默认出口(任务 upload_url 优先)
     std::string          silentUploadUrl_;          // 静默检测出口(/silent/upload)
     float                confidenceLow_  = 0.1f;    // >= 低阈值: 传给我们的检测服务
@@ -263,23 +235,9 @@ private:
     std::string                standardRoot_;                        // standardImg 标签根目录
     std::string                reportToken_;                         // 上报 token(任务级缺省)
     mutable unsigned           supportedTypes_ = 0xFFFFFFFFu;        // bit n = 推理支持的标定 type n
-    std::size_t reportCount_    = 0;       // 观测: 已产出报告数
+    std::size_t reportCount_    = 0;       // 观测: 已交接给 ReportUnit 的平台报告点数
     std::size_t processedCount_ = 0;       // 观测: 已判定预置位数
     std::size_t abortedCount_   = 0;       // 观测: 被停止中止的预置位数
-
-    // —— 异步图片上传：有界队列(条数+总字节) + 单后台 worker；JPEG 归请求自有 ——
-    mutable std::mutex              uploadMtx_;
-    std::condition_variable       uploadCv_;
-    std::deque<ImageUploadRequest> uploadQ_;
-    std::size_t                   uploadBytes_ = 0;
-    bool                          uploadRunning_ = false;
-    bool                          uploadActive_ = false;
-    bool                          uploadStopped_ = false;
-    std::thread                   uploadTh_;
-    std::atomic<std::size_t>      uploadQueued_{0};
-    std::atomic<std::size_t>      uploadOk_{0};
-    std::atomic<std::size_t>      uploadFailed_{0};
-    std::atomic<std::size_t>      uploadDropped_{0};
 
     UnitId        id_ = 0;
     RuntimeManager* rt_ = nullptr;
@@ -300,19 +258,12 @@ public:
     virtual ~IClarityEstimator() = default;
     virtual bool estimate(const FrameHandle& frame, FrameBlockPool& pool, float& score) = 0;
 };
-class IReportImageEncoder {                        // 报告配图: 整帧(可画框+文案) -> JPEG q85 -> base64
-public:
-    virtual ~IReportImageEncoder() = default;
-    virtual bool encode(const FrameHandle& frame, FrameBlockPool& pool,
-                        bool hasBox, float x1, float y1, float x2, float y2,
-                        const std::string& text, std::string& outBase64) = 0;
-};
 
 // 一次抓拍的完整结果: 替代"FrameHandle& out + YyCaptureMeta& meta"两个出参,
-//   调用点只接一个返回值; ok 时 frame 的 refs=1, 由调用方移交或 release。
+//   调用点只接一个返回值; ok 时 frame 持有 refs=1 的帧，由 FrameLease 负责归还。
 struct CaptureOutcome {
     bool          ok = false;
-    FrameHandle   frame;                    // 成功帧(ok=false 时为默认空句柄)
+    FrameLease    frame;                    // 成功帧所有权(ok=false 时为空)
     YyCaptureMeta meta;                     // clarity / attempts / dx / dy
 };
 
@@ -355,6 +306,7 @@ private:
 // ————————————————————————————————————————————————
 class YyCaptureUnit final : public TypedUnitBase<RunRequest> {
 public:
+    ~YyCaptureUnit() override { stop(); }                // 析构前先停线程，避免基类析构阶段访问已销毁成员
     UnitId id() const { return id_; }
     void   init(RuntimeManager& rt);                    // 输入队列丢弃旧 Route 时通知编排者收口
     void   attach(DeviceManager* devices, IDeviceControlService* ctl, DeviceId cameraId,
@@ -385,6 +337,7 @@ private:
 // ————————————————————————————————————————————————
 class YyInferUnit final : public TypedUnitBase<InferRequest> {
 public:
+    ~YyInferUnit() override { stop(); }                  // 析构前先停线程并归还队列残留帧
     UnitId id() const { return id_; }
     void   init(RuntimeManager& rt);                    // 输入队列丢弃钩子: 归还被背压丢掉的帧
     void   attach(FrameBlockPool* pool, IInspector* insp, InspectionOrchestrator* orch);
@@ -411,6 +364,7 @@ public:
 };
 class DeviceControlService final : public WorkerUnitBase, public IDeviceControlService {
 public:
+    ~DeviceControlService() override { stop(); }
     UnitId id() const override { return id_; }
     void   init(RuntimeManager&) override;
     int    readSensor(DeviceId, MetricsSnapshot&) override;    // 从设备无锁快照读
