@@ -23,6 +23,12 @@ InspectionOrchestrator::~InspectionOrchestrator() {
     stop();                                  // 先停本单元线程再析构成员；报告/上传线程由装配根按序停
 }
 
+UnitMetrics InspectionOrchestrator::metrics() const {
+    UnitMetrics m = TypedUnitBase<OrchMessage>::metrics();
+    stages_.fill(m.stages);
+    return m;
+}
+
 void InspectionOrchestrator::init(RuntimeManager& rt) {
     rt_ = &rt;
     TypedUnitBase<OrchMessage>::init(rt);     // 建本单元强类型输入队列

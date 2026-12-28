@@ -37,6 +37,7 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
     //   调用方 doRun 只保留"路线级"进度行, 主干不再为日志留临时变量。
     CaptureOutcome oc;
     const auto t0 = std::chrono::steady_clock::now();
+    StageTimer presetStage(stages_, kStagePreset);   // 每次 capturePreset 都记总耗时(含失败/取消)
     auto isCancelled = [&]() { return cancelled && cancelled(); };
     auto logResult = [&](bool ok) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -58,18 +59,26 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
     a["action"] = Json("gotoPreset");
     a["channel"] = Json(static_cast<std::int64_t>(channel));
     a["presetSn"] = Json(static_cast<std::int64_t>(presetSn));
-    if (ctl_->control(cameraId_, "gotoPreset", makeJson(std::move(a))) != 0) {
+    int gotoRc = -1;
+    {
+        StageTimer t(stages_, kStagePtz);
+        gotoRc = ctl_->control(cameraId_, "gotoPreset", makeJson(std::move(a)));
+    }
+    if (gotoRc != 0) {
         logResult(false);
         return oc;
     }
     // 驻留切成 50ms 片检查取消：停止/换任务不必等完整 dwellMs 才退出。
-    const auto dwellEnd = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(cfg_.dwellMs > 0 ? cfg_.dwellMs : 0);
-    while (std::chrono::steady_clock::now() < dwellEnd) {
-        if (isCancelled()) return oc;
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              dwellEnd - std::chrono::steady_clock::now()).count();
-        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::int64_t>(50, std::max<std::int64_t>(0, left))));
+    {
+        StageTimer t(stages_, kStageDwell);
+        const auto dwellEnd = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(cfg_.dwellMs > 0 ? cfg_.dwellMs : 0);
+        while (std::chrono::steady_clock::now() < dwellEnd) {
+            if (isCancelled()) return oc;
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  dwellEnd - std::chrono::steady_clock::now()).count();
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<std::int64_t>(50, std::max<std::int64_t>(0, left))));
+        }
     }
     if (isCancelled()) return oc;
 
@@ -77,7 +86,12 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
         if (isCancelled()) return oc;
         oc.meta.attempts = attempt;
         FrameHandle fh;
-        if (!cam_->snapshot(channel, cfg_.captureWidth, cfg_.captureHeight, oc.meta, fh)) {
+        bool snapped = false;
+        {
+            StageTimer t(stages_, kStageSnapshot);
+            snapped = cam_->snapshot(channel, cfg_.captureWidth, cfg_.captureHeight, oc.meta, fh);
+        }
+        if (!snapped) {
             continue;
         }
         // snapshot 成功即包成 FrameLease：取消/重拍/返回失败都由 RAII 自动归池。
@@ -87,6 +101,7 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
         //   (灰度 -> 四边各去 20% -> Laplacian(CV_64F).var())，门限仍是 cfg.clarityThreshold。
         if (clarity_ && pool_ && cfg_.clarityThreshold > 0.f) {
             float score = oc.meta.clarity;
+            StageTimer t(stages_, kStageClarity);
             if (clarity_->estimate(lease.handle(), *pool_, score)) oc.meta.clarity = score;
         }
         // 同 Python: 第 maxRetries 次仍糊也照用（不丢点），只在中间轮次重拍。
@@ -95,7 +110,12 @@ CaptureOutcome PresetCapturer::capturePreset(int channel, int presetSn,
             // 标准图 ECC 偏移：抓到清晰帧后算一次，写回 meta 供 judge 扣减。
             if (offset_ && !standardImagePath.empty()) {
                 float dx = 0.f, dy = 0.f;
-                if (offset_->estimate(lease.handle(), *pool_, standardImagePath, dx, dy)) {
+                bool offsetOk = false;
+                {
+                    StageTimer t(stages_, kStageEcc);
+                    offsetOk = offset_->estimate(lease.handle(), *pool_, standardImagePath, dx, dy);
+                }
+                if (offsetOk) {
                     oc.meta.dx = dx;
                     oc.meta.dy = dy;
                 } else {
@@ -169,6 +189,12 @@ void YyCaptureUnit::stop() {
     while (input_->waitPop(r, 0)) {
         if (orch_) orch_->onRouteDropped(r.routeId);
     }
+}
+
+UnitMetrics YyCaptureUnit::metrics() const {
+    UnitMetrics m = TypedUnitBase<RunRequest>::metrics();
+    capturer_.fillStageMetrics(m.stages);
+    return m;
 }
 
 // "bus 2..13" / "bus 17..28 + 122..127": 组内 busId 常不连续(preset4 = 17..28 + 122..127),
@@ -316,6 +342,12 @@ void YyInferUnit::handleNow(InferRequest& req) {
         }
     }
     // orch_ 为空时 ev 析构自动归还帧。
+}
+
+UnitMetrics YyInferUnit::metrics() const {
+    UnitMetrics m = TypedUnitBase<InferRequest>::metrics();
+    if (inspector_) inspector_->fillStageMetrics(m.stages);
+    return m;
 }
 
 } // namespace iotbox

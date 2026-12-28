@@ -11,9 +11,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -28,6 +28,14 @@ using namespace vision;
 using Model = RknnModel;
 
 namespace {
+
+// 第二步细分观测：每个阶段的耗时由 StageTimer 在对应边界记录。
+//   decode=JPEG/BGR->BGR；preprocess=灰度/缩放/指针 ROI 拉正；meter/pointer/box/glass=各模型原始 run；
+//   postprocess=检测框/分割解码与指针角度提取。多次调用(重试/多模型)按次数累计。
+enum StageIndex : std::size_t {
+    kStageDecode = 0, kStagePreprocess, kStageMeter, kStagePointer,
+    kStageBox, kStageGlass, kStagePostprocess
+};
 
 const std::vector<std::string> kMeterLabels = {
     "KaiGuanT", "KaiGuanB", "KaiGuanL", "KaiGuanR", "KaiGuanTL", "KaiGuanTR", "KaiGuanBL",
@@ -239,6 +247,7 @@ struct RknnInspector::Impl {
     Model glass;
     bool boxLoaded = false;
     bool glassLoaded = false;
+    StageStats stages{"decode", "preprocess", "meter", "pointer", "box", "glass", "postprocess"};
 };
 
 RknnInspector::RknnInspector() : impl_(std::make_unique<Impl>()) {}
@@ -277,13 +286,22 @@ unsigned RknnInspector::supportedTypeMask() const {
     return mask;
 }
 
+void RknnInspector::fillStageMetrics(std::vector<StageMetrics>& out) const {
+    impl_->stages.fill(out);
+}
+
 InferenceResult RknnInspector::recognize(int channel, int presetSn, const FrameHandle& frame,
                                          FrameBlockPool& pool) {
     (void)channel;
     (void)presetSn;
     InferenceResult res;
     cv::Mat bgr;
-    if (!decodeFrame(frame, pool, bgr)) {
+    bool decoded = false;
+    {
+        StageTimer t(impl_->stages, kStageDecode);
+        decoded = decodeFrame(frame, pool, bgr);
+    }
+    if (!decoded) {
         logx::warn("", "[rknn] decode frame failed\n");
         res.status = InferenceStatus::DecodeFailed;   // failedTypeMask=0: 整帧不可用
         return res;
@@ -300,18 +318,30 @@ InferenceResult RknnInspector::recognize(int channel, int presetSn, const FrameH
 
     // 1) 仪表/按钮/压板：灰度三通道 1280
     cv::Mat gray, gray3, meterIn;
-    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-    cv::cvtColor(gray, gray3, cv::COLOR_GRAY2BGR);
-    cv::resize(gray3, meterIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+    {
+        StageTimer t(impl_->stages, kStagePreprocess);
+        cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+        cv::cvtColor(gray, gray3, cv::COLOR_GRAY2BGR);
+        cv::resize(gray3, meterIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+    }
 
     std::vector<RawOutput> meterOut;
-    if (!impl_->meter.run(meterIn, meterOut)) {
+    bool meterOk = false;
+    {
+        StageTimer t(impl_->stages, kStageMeter);
+        meterOk = impl_->meter.run(meterIn, meterOut);
+    }
+    if (!meterOk) {
         logx::warn("", "[rknn] meter inference failed\n");
         res.status = InferenceStatus::ExecutionFailed;
         return res;
     }
     std::vector<DetBox> dets;
-    decodeDetect(meterOut, impl_->cfg.meterInput, impl_->cfg.objThreshold, impl_->cfg.nmsThreshold, dets);
+    {
+        StageTimer t(impl_->stages, kStagePostprocess);
+        decodeDetect(meterOut, impl_->cfg.meterInput, impl_->cfg.objThreshold,
+                     impl_->cfg.nmsThreshold, dets);
+    }
     if (std::getenv("IOTBOX_RKNN_DEBUG")) {
         logx::warn("", "[rknn] image=%dx%d meter dets=%zu\n", bgr.cols, bgr.rows, dets.size());
         for (const DetBox& d : dets)
@@ -347,30 +377,41 @@ InferenceResult RknnInspector::recognize(int channel, int presetSn, const FrameH
                 if (x2 > x1 && y2 > y1) {
                     cv::Mat cropIn;
                     // 先按 Python read_angle 做 4 点透视拉正；取不到 4 角点就退回直接缩放
-                    const bool warped =
-                        warpMeterRoi(meterIn, x1, y1, x2, y2, impl_->cfg.meterInput, cropIn);
-                    if (!warped) {
-                        const cv::Mat crop = meterIn(cv::Rect(x1, y1, x2 - x1, y2 - y1));
-                        cv::resize(crop, cropIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+                    bool warped = false;
+                    {
+                        StageTimer t1(impl_->stages, kStagePreprocess);
+                        warped = warpMeterRoi(meterIn, x1, y1, x2, y2, impl_->cfg.meterInput, cropIn);
+                        if (!warped) {
+                            const cv::Mat crop = meterIn(cv::Rect(x1, y1, x2 - x1, y2 - y1));
+                            cv::resize(crop, cropIn, cv::Size(impl_->cfg.meterInput, impl_->cfg.meterInput));
+                        }
+                        // Python 送指针模型前转灰度 3 通道（表盘指针不吃颜色）
+                        cv::cvtColor(cropIn, cropIn, cv::COLOR_BGR2GRAY);
+                        cv::cvtColor(cropIn, cropIn, cv::COLOR_GRAY2BGR);
                     }
                     // 现场排障开关: 一眼看出这块表是被拉正了还是退化成缩放
                     if (std::getenv("IOTBOX_WARP_TRACE")) {
                         logx::info("meter", "[meter] warp=%d roi=(%d,%d)-(%d,%d) in=%dx%d",
                                    warped ? 1 : 0, x1, y1, x2, y2, cropIn.cols, cropIn.rows);
                     }
-                    // Python 送指针模型前转灰度 3 通道（表盘指针不吃颜色）
-                    cv::cvtColor(cropIn, cropIn, cv::COLOR_BGR2GRAY);
-                    cv::cvtColor(cropIn, cropIn, cv::COLOR_GRAY2BGR);
                     std::vector<RawOutput> segOut;
-                    if (impl_->pointer.run(cropIn, segOut)) {
+                    bool pointerOk = false;
+                    {
+                        StageTimer t1(impl_->stages, kStagePointer);
+                        pointerOk = impl_->pointer.run(cropIn, segOut);
+                    }
+                    if (pointerOk) {
                         ran = true;
                         std::vector<DetBox> segBoxes;
                         std::vector<cv::Mat> masks;
-                        decodeSeg(segOut, impl_->cfg.meterInput, impl_->cfg.objThreshold,
-                                  impl_->cfg.nmsThreshold, segBoxes, masks);
-                        if (!masks.empty()) {
-                            r.angle = angleFromMask(masks.front());
-                            r.angleValid = true;
+                        {
+                            StageTimer t1(impl_->stages, kStagePostprocess);
+                            decodeSeg(segOut, impl_->cfg.meterInput, impl_->cfg.objThreshold,
+                                      impl_->cfg.nmsThreshold, segBoxes, masks);
+                            if (!masks.empty()) {
+                                r.angle = angleFromMask(masks.front());
+                                r.angleValid = true;
+                            }
                         }
                     }
                 }
@@ -387,24 +428,36 @@ InferenceResult RknnInspector::recognize(int channel, int presetSn, const FrameH
     // 2) 箱门/玻璃：640 彩色检测（模型存在才跑）
     if (impl_->boxLoaded || impl_->glassLoaded) {
         cv::Mat small;
-        cv::resize(bgr, small, cv::Size(impl_->cfg.boxInput, impl_->cfg.boxInput));
-        struct Extra { Model* m; const char* label; int type; };
+        {
+            StageTimer t(impl_->stages, kStagePreprocess);
+            cv::resize(bgr, small, cv::Size(impl_->cfg.boxInput, impl_->cfg.boxInput));
+        }
+        struct Extra { Model* m; const char* label; int type; StageIndex stage; };
         Extra extras[] = {
-            {&impl_->box, "box_open", 4},
-            {&impl_->glass, "broken", 5}
+            {&impl_->box, "box_open", 4, kStageBox},
+            {&impl_->glass, "broken", 5, kStageGlass}
         };
         const float ex = static_cast<float>(bgr.cols) / static_cast<float>(impl_->cfg.boxInput);
         const float ey = static_cast<float>(bgr.rows) / static_cast<float>(impl_->cfg.boxInput);
         for (const Extra& e : extras) {
             if (!e.m->loaded()) continue;
             std::vector<RawOutput> o;
-            if (!e.m->run(small, o)) {
+            bool modelOk = false;
+            {
+                StageTimer t(impl_->stages, e.stage);
+                modelOk = e.m->run(small, o);
+            }
+            if (!modelOk) {
                 logx::warn("", "[rknn] %s model inference failed\n", e.label);
                 res.failedTypeMask |= 1u << e.type;
                 continue;
             }
             std::vector<DetBox> d;
-            decodeDetect(o, impl_->cfg.boxInput, impl_->cfg.objThreshold, impl_->cfg.nmsThreshold, d);
+            {
+                StageTimer t(impl_->stages, kStagePostprocess);
+                decodeDetect(o, impl_->cfg.boxInput, impl_->cfg.objThreshold,
+                             impl_->cfg.nmsThreshold, d);
+            }
             for (const DetBox& b : d) {
                 YyRecognition r;
                 r.cls = e.label;

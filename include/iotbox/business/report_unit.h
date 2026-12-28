@@ -189,6 +189,7 @@ public:
     std::size_t encodeFailed() const { return encodeFailed_.load(); }
     std::size_t uploadRequestsQueued() const { return uploadRequestsQueued_.load(); }
     std::size_t uploadRequestsRejected() const { return uploadRequestsRejected_.load(); }
+    UnitMetrics metrics() const override;          // handleNow 指标 + encode/copy-jpeg/report/upload 阶段
     bool waitIdle(int timeoutMs);
 
 private:
@@ -217,6 +218,10 @@ private:
     std::atomic<std::size_t> encodeFailed_{0};
     std::atomic<std::size_t> uploadRequestsQueued_{0};
     std::atomic<std::size_t> uploadRequestsRejected_{0};
+
+    // 第二步细分观测：encode=encodeBatch；copy-jpeg=原图拷贝；report=平台报告组装+发布；upload=上传入队。
+    enum StageIndex : std::size_t { kStageEncode = 0, kStageCopyJpeg, kStageReport, kStageUpload };
+    StageStats stages_{"encode", "copy-jpeg", "report", "upload"};
 };
 
 } // namespace iotbox

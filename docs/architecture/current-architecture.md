@@ -10,7 +10,7 @@
 | L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | MQTT 入站、连接/主题鉴权、`YongYaoCodec` 归一、`MessageBus`、egress 邮箱（条数+16MiB 双预算）与 HTTP 出口 | `PresentationLayer`、`MqttEndpoint`、`YongYaoCodec`、`AuthService`、`MessageBus`、`CurlCliImageUploader`、`RecordingImageUploader` |
 | L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告处理与图片上传 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`ReportUnit`、`UploadWorker`、`InspectionJudge`、`PersonOrchestrator` |
 | L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池与 RAII 帧租约、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`FrameLease`、`RockchipHal` |
-| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约、轻量只读观测 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`QueueMetrics`/`UnitMetrics`/`MetricsCollector`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
+| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约、轻量只读观测 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`QueueMetrics`/`UnitMetrics`/`StageMetrics`/`MetricsCollector`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
 | 配置/视觉/模型 | `include/iotbox/config/`、`vision/`、`business/inspection/`、`business/person/` | 统一配置装载、图像编解码/清晰度/ECC/标注、RKNN 模型封装 | `AppConfig`、`ImageCodec`、`RknnInspector`、`PersonInspector` |
 
 分层边界：
@@ -35,6 +35,12 @@
 - worker 生命周期收口：`start()/stop()` 在基座内用生命周期锁串行化并幂等，线程创建异常会回收已起线程；析构先 `stop()`（`TypedUnitBase`/`WorkerUnitBase` 基类析构兜底，派生类如 `ReportUnit`/`UploadWorker`/`PersonOrchestrator` 也显式先停线程，避免基类析构阶段访问已销毁成员）。`ReportUnit`/`UploadWorker` 的 stop 语义：等待当前处理/在途上传结束，取消未发队列项并释放其帧/字节，之后拒绝新请求；上传 worker 的 stop 是终态。
 - 队列与线程参数来自 `ResourceProfileSet`（`DefaultProfileProvider` 按平台分档），`RuntimeManager::createQueue<T>()` 是装配期唯一建队列入口。
 - 轻量只读观测（第一步）：`include/iotbox/core/metrics.h` 定义 `QueueMetrics` / `UnitMetrics` / `IMetricsSource` / `MetricsCollector`，只做汇总输出，不参与调度、不增减线程。`BoundedQueue` 记录当前/峰值条数、accepted/rejected/evicted/dequeued 与排队等待（入队打时间戳、出队计算微秒级 wait）；`TypedUnitBase` / `WorkerUnitBase` 在 `runLoop` 统一记录 `handleNow` 执行次数与耗时（微秒级累计/最大，不含 `waitPop` 排队），`UploadWorker` 额外记录条数/字节上限、拒绝/取消、队列等待与上传调用耗时。`RuntimeManager` 仍只保存画像和建队列。
+- 第二步内部阶段细分：同一 `metrics.h` 增加 `StageMetrics{name,count,totalUs,maxUs}`、固定槽位无锁累加器 `StageStats` 与 RAII `StageTimer`；`UnitMetrics::stages` 随 `metrics()` 快照输出，`MetricsCollector::format()` 在对应 Unit 下追加 `Stages:` 行（avg/max/n，n 为该阶段进入次数，重试/多次模型调用会累计）。各模块只在自身边界打点，不依赖外部监控线程：
+  - `[capture-chN]`：`preset`（单次 `capturePreset` 总耗时）/`ptz`（gotoPreset 控制）/`dwell`（驻留等待）/`snapshot`（每次抓图尝试）/`clarity`（每次清晰度估计）/`ecc`（成功帧偏移估计）；`handleNow` 仍是整条路线的总耗时。
+  - `[infer]`：`RknnInspector` 在 `recognize` 内部记录 `decode`（JPEG/BGR 解码）/`preprocess`（灰度、缩放、指针 ROI 拉正）/`meter`/`pointer`/`box`/`glass`（各模型原始 run）/`postprocess`（检测/分割解码与指针角度），经 `IInspector::fillStageMetrics()` 并入 `YyInferUnit::metrics()`；`MockInspector` 默认无细分。
+  - `[report]`：`encode`（`encodeBatch`）/`copy-jpeg`（原图拷贝一次）/`report`（逐点平台报告组装+发布）/`upload`（向 `UploadWorker` 入队）。
+  - `[orchestrator]`：`judge`（逐业务点 `InspectionJudge::judge`）/`submit`（向 `ReportUnit` 交接请求）。
+  - `[upload]`：队列等待与 `UploadWorker` 的 Process（上传器调用耗时）已由第一步的 Wait/Process 行给出，不重复建 Stage 行。
 
 ## 3. 巡检与图片采集两条业务线
 

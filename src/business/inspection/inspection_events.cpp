@@ -114,6 +114,7 @@ void InspectionOrchestrator::onCaptured(CapturedEvent& ev) {
         bool submitted = false;
         if (judgedNow > 0) {
             if (reportUnit_) {
+                StageTimer t(stages_, kStageSubmit);
                 submitted = reportUnit_->submit(std::move(req));
             } else {
                 req.frame.reset();
@@ -219,8 +220,12 @@ void InspectionOrchestrator::onRecognized(RecognizedEvent& ev) {
                 continue;
             }
         }
-        const YyJudgeResult r = judge_.judge(recs, it->second,
-                                             static_cast<float>(dx), static_cast<float>(dy));
+        YyJudgeResult r;
+        {
+            StageTimer t(stages_, kStageJudge);
+            r = judge_.judge(recs, it->second,
+                             static_cast<float>(dx), static_cast<float>(dy));
+        }
 
         // —— 静默检测双阈值分流（两个条件各自独立判断，都取 >=）——
         //   未检出/未匹配(detected=false): 不参与阈值，照旧上报永耀；
@@ -258,6 +263,7 @@ void InspectionOrchestrator::onRecognized(RecognizedEvent& ev) {
     bool submitted = false;
     if (judgedNow > 0) {
         if (reportUnit_) {
+            StageTimer t(stages_, kStageSubmit);
             submitted = reportUnit_->submit(std::move(req));
         } else {
             req.frame.reset();

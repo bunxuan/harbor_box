@@ -148,6 +148,7 @@ public:
     std::size_t processedCount() const { std::lock_guard<std::recursive_mutex> g(mtx_); return processedCount_; }
     std::size_t abortedCount()   const { std::lock_guard<std::recursive_mutex> g(mtx_); return abortedCount_; }
     InspPhase phase() const { std::lock_guard<std::recursive_mutex> g(mtx_); return phase_; }
+    UnitMetrics metrics() const override;                 // handleNow 指标 + judge/submit 细分阶段
 
     // 队列拒绝/丢弃事件时的收口入口：单元在 post 失败时调用；编排者输入队列的
     //   discard hook 在 DISCARD_OLDEST 淘汰旧事件时调用。避免 route 永远等不到 judged/skipped。
@@ -246,6 +247,10 @@ private:
     DeviceControlService* control_ = nullptr;
 
     InspPhase  phase_ = InspPhase::IDLE;
+
+    // 第二步细分观测：judge = 逐业务点判定调用；submit = 向 ReportUnit 交接报告请求。
+    enum StageIndex : std::size_t { kStageJudge = 0, kStageSubmit = 1 };
+    StageStats stages_{"judge", "submit"};
 };
 
 // ————————————————————————————————————————————————
@@ -285,7 +290,13 @@ public:
                                  const std::function<bool()>& cancelled = {});
     bool goHome(int channel);
     std::size_t capturedCount() const { return captured_; }
+    // 把抓拍内部阶段耗时(ptz/dwell/snapshot/clarity/ecc/preset)追加到 Unit 指标快照。
+    void fillStageMetrics(std::vector<StageMetrics>& out) const { stages_.fill(out); }
 private:
+    // 第二步细分观测：preset 是单次 capturePreset 总耗时；snapshot/clarity 在模糊重拍时按尝试次数累计。
+    enum StageIndex : std::size_t {
+        kStagePreset = 0, kStagePtz, kStageDwell, kStageSnapshot, kStageClarity, kStageEcc
+    };
     IPresetCamera*         cam_ = nullptr;
     IDeviceControlService* ctl_ = nullptr;
     DeviceId               cameraId_ = 0;
@@ -294,6 +305,7 @@ private:
     IOffsetEstimator*      offset_ = nullptr;
     IClarityEstimator*     clarity_ = nullptr;
     std::size_t            captured_ = 0;
+    StageStats             stages_{"preset", "ptz", "dwell", "snapshot", "clarity", "ecc"};
 };
 
 // ————————————————————————————————————————————————
@@ -319,6 +331,7 @@ public:
     void   setEpoch(std::uint32_t e) { epoch_.store(e); } // 任务代数: 队列里更老的 Route 直接丢弃
     void   stop();                                      // 停线程并清空残留 RunRequest（无帧资源）
     std::size_t capturedCount() const { return captured_; }
+    UnitMetrics metrics() const override;              // 路线级 handleNow 指标 + 抓拍内部阶段
 private:
     void doRun(const RunRequest& req);                  // 本单元线程内跑完整条路线
     UnitId                 id_ = 0;
@@ -344,6 +357,7 @@ public:
     void   handleNow(InferRequest& req) override;       // 一次识别请求
     void   stop();                                      // 停线程并归还队列中残留 InferRequest 的帧
     FrameBlockPool* pool() const { return pool_; }      // 供编排者释放陈旧帧(停止时在途结果)
+    UnitMetrics metrics() const override;              // 单次识别 handleNow 指标 + Inspector 内部阶段
 private:
     UnitId                 id_ = 0;
     FrameBlockPool*        pool_      = nullptr;        // 帧池(用完 release 归零)

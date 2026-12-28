@@ -148,6 +148,12 @@ void ReportUnit::finishOnePending() {
     notifyIdle();
 }
 
+UnitMetrics ReportUnit::metrics() const {
+    UnitMetrics m = TypedUnitBase<ReportRequest>::metrics();
+    stages_.fill(m.stages);
+    return m;
+}
+
 void ReportUnit::drainInputQueue() {
     if (!input_) return;
     std::size_t n = 0;
@@ -210,8 +216,12 @@ void ReportUnit::process(ReportRequest& req) {
     if (needImageEncode) {
         if (imageEncoder_ && req.frame && req.frame.pool()) {
             // 一帧只 decode 一次；plain 与各 box clone 由 encoder 内部完成。
-            const bool ok = imageEncoder_->encodeBatch(req.frame.handle(), *req.frame.pool(),
-                                                       needPlain, boxes, plainB64, boxedB64);
+            bool ok = false;
+            {
+                StageTimer t(stages_, kStageEncode);
+                ok = imageEncoder_->encodeBatch(req.frame.handle(), *req.frame.pool(),
+                                                needPlain, boxes, plainB64, boxedB64);
+            }
             if (!ok) {
                 encodeFailed_.fetch_add(1);
                 logx::warn("", "[report] encodeBatch failed (preset=%d points=%zu) -> placeholder fallback",
@@ -225,7 +235,12 @@ void ReportUnit::process(ReportRequest& req) {
     std::string captureTime;
     const bool anyRawUpload = wantOriginal || wantSilent;
     if (anyRawUpload && uploadWorker_) {
-        if (!copyFrameJpeg(req.frame, rawJpeg, captureTime)) {
+        bool copied = false;
+        {
+            StageTimer t(stages_, kStageCopyJpeg);
+            copied = copyFrameJpeg(req.frame, rawJpeg, captureTime);
+        }
+        if (!copied) {
             logx::warn("", "[report] copy frame JPEG failed (preset=%d) -> upload skipped", meta.presetSn);
         }
     }
@@ -253,7 +268,12 @@ void ReportUnit::process(ReportRequest& req) {
             return false;
         }
         const std::size_t bytes = up.len;
-        if (!uploadWorker_->submit(std::move(up))) {
+        bool accepted = false;
+        {
+            StageTimer t(stages_, kStageUpload);
+            accepted = uploadWorker_->submit(std::move(up));
+        }
+        if (!accepted) {
             uploadRequestsRejected_.fetch_add(1);
             logx::warn("", "[%s] upload not queued (preset=%d, %zu bytes)", what, presetSn, bytes);
             return false;
@@ -279,29 +299,34 @@ void ReportUnit::process(ReportRequest& req) {
     for (std::size_t i = 0; i < req.points.size(); ++i) {
         const ReportPointVerdict& pt = req.points[i];
         if (pt.toPlatform) {
-            std::string imgB64 = plainB64;
-            if (pt.verdict.hasBox) {
-                const int bi = pointBoxIndex[i];
-                if (bi >= 0 && static_cast<std::size_t>(bi) < boxedB64.size() && !boxedB64[bi].empty())
-                    imgB64 = boxedB64[bi];
+            std::size_t imgSize = 0;
+            {
+                StageTimer t(stages_, kStageReport);
+                std::string imgB64 = plainB64;
+                if (pt.verdict.hasBox) {
+                    const int bi = pointBoxIndex[i];
+                    if (bi >= 0 && static_cast<std::size_t>(bi) < boxedB64.size() && !boxedB64[bi].empty())
+                        imgB64 = boxedB64[bi];
+                }
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                JsonPtr rep = assembleYyReport(meta.taskName, meta.sipId, meta.channel,
+                                               pt.name, meta.presetSn, pt.busId, pt.calType,
+                                               pt.platformSeq, meta.totalPoints, pt.verdict,
+                                               nowMs, imgB64);
+                Message ev;
+                ev.type = MsgType::EVENT;
+                ev.origin = ProtocolId::MQTT;
+                ev.payload.topic = topics::kEvtInspectionReport;
+                ev.payload.json = rep;
+                ev.egressUrl   = meta.alarmUpload;
+                ev.egressToken = meta.token;
+                if (bus_) bus_->publish(ev);
+                imgSize = imgB64.size();
             }
-            const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            JsonPtr rep = assembleYyReport(meta.taskName, meta.sipId, meta.channel,
-                                           pt.name, meta.presetSn, pt.busId, pt.calType,
-                                           pt.platformSeq, meta.totalPoints, pt.verdict,
-                                           nowMs, imgB64);
-            Message ev;
-            ev.type = MsgType::EVENT;
-            ev.origin = ProtocolId::MQTT;
-            ev.payload.topic = topics::kEvtInspectionReport;
-            ev.payload.json = rep;
-            ev.egressUrl   = meta.alarmUpload;
-            ev.egressToken = meta.token;
-            if (bus_) bus_->publish(ev);
             reportsGenerated_.fetch_add(1);
             logx::info("", "[preset %d/bus %d] reported (%d/%d) img=%zuB",
-                       meta.presetSn, pt.busId, pt.platformSeq, meta.totalPoints, imgB64.size());
+                       meta.presetSn, pt.busId, pt.platformSeq, meta.totalPoints, imgSize);
         }
 
         if (pt.toOurs && !pt.silentText.empty()) {

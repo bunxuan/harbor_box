@@ -21,6 +21,7 @@
 
 #include "iotbox/driver/driver.h"      // FrameHandle/FrameBlockPool(推理接口签名)
 #include "iotbox/core/json.h"
+#include "iotbox/core/metrics.h"       // StageMetrics(可选内部阶段耗时)
 
 namespace iotbox {
 
@@ -147,6 +148,9 @@ public:
                                       FrameBlockPool&) = 0;
     // 本实现具备的标定类型能力位(bit n = 标定 type n)；route 展开前用于过滤无能力点。
     virtual unsigned supportedTypeMask() const = 0;
+    // 可选：把本实现内部的细分阶段耗时并入调用单元([infer])的观测快照。
+    //   默认无细分(Mock/轻量实现)；真机 RknnInspector 覆盖为 decode/preprocess/meter/pointer/box/glass/postprocess。
+    virtual void fillStageMetrics(std::vector<StageMetrics>& out) const { (void)out; }
 };
 
 // 仿真推理：按预置位查场景表（标准图坐标），无场景返回空(正常未检出)

@@ -35,6 +35,7 @@ public:
     InferenceResult recognize(int channel, int presetSn, const FrameHandle& frame,
                               FrameBlockPool& pool) override;
     unsigned supportedTypeMask() const override;
+    void fillStageMetrics(std::vector<StageMetrics>& out) const override;
 
 private:
     struct Impl;

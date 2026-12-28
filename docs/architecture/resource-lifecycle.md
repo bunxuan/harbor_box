@@ -53,7 +53,7 @@ InspectionOrchestrator::onCaptured(CapturedEvent&)
 
 ## 3. 队列背压与丢弃钩子
 
-- `BoundedQueue`（mutex + `std::deque<Entry>`）按元素条数封顶；每个 Entry 带成功入队时间戳，用于出队时统计排队等待。队列自身维护容量/当前/峰值、accepted/rejected/evicted/dequeued、waitTotalUs/waitMaxUs 并通过 `metrics()` 输出（`watermark()` 保持为当前长度）；`TypedUnitBase` / `WorkerUnitBase` 在 `runLoop` 记录 `handleNow` 次数与微秒级耗时，统一由装配根的 `MetricsCollector` 汇总。满时按 `DropPolicy`：
+- `BoundedQueue`（mutex + `std::deque<Entry>`）按元素条数封顶；每个 Entry 带成功入队时间戳，用于出队时统计排队等待。队列自身维护容量/当前/峰值、accepted/rejected/evicted/dequeued、waitTotalUs/waitMaxUs 并通过 `metrics()` 输出（`watermark()` 保持为当前长度）；`TypedUnitBase` / `WorkerUnitBase` 在 `runLoop` 记录 `handleNow` 次数与微秒级耗时，各模块再用 `StageStats`/`StageTimer` 在自身边界记录内部阶段（采集 ptz/dwell/snapshot/clarity/ecc、推理 decode/preprocess/各模型/postprocess、报告 encode/copy-jpeg/report/upload、编排 judge/submit），统一由装配根的 `MetricsCollector` 汇总。满时按 `DropPolicy`：
   - `DISCARD_OLDEST`：淘汰队列里最旧的元素（先移出、解锁后再调用 discard hook），新元素入队并返回 true；
   - `DISCARD_NEWEST`：`tryPush` 返回 false，新元素未入队、归调用方；
   - `REJECT`：`tryPush` 返回 false，新元素未入队、归调用方（不是阻塞等待）。

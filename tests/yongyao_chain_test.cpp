@@ -19,6 +19,7 @@
 #include "iotbox/core/topics.h"
 #include "iotbox/business/business.h"
 #include "iotbox/presentation/presentation.h"
+#include "iotbox/vision/offset_estimator.h"
 #include "iotbox/presentation/yongyao_codec.h"
 
 using namespace iotbox;
@@ -31,6 +32,10 @@ static void check(bool ok, const char* name) {
 }
 static bool contains(const std::string& s, const std::string& sub) {
     return s.find(sub) != std::string::npos;
+}
+static const StageMetrics* findStage(const UnitMetrics& m, const std::string& name) {
+    for (const auto& s : m.stages) if (s.name == name) return &s;
+    return nullptr;
 }
 static ByteBuffer toBytes(const std::string& s) {
     ByteBuffer b;
@@ -220,6 +225,41 @@ private:
     void handleNow(Task&) override {
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
         handled.fetch_add(1);
+    }
+};
+
+// 第二步阶段观测测试替身：清晰度/ECC 各睡 2ms，保证对应阶段耗时 >0。
+class SleepyClarity final : public IClarityEstimator {
+public:
+    bool estimate(const FrameHandle&, FrameBlockPool&, float& score) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        score = 200.f;
+        return true;
+    }
+};
+
+class SleepyOffset final : public IOffsetEstimator {
+public:
+    bool estimate(const FrameHandle&, FrameBlockPool&, const std::string&,
+                  float& dx, float& dy) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        dx = 1.25f;
+        dy = 0.5f;
+        return true;
+    }
+};
+
+// 模拟真机 RknnInspector 向 [infer] 单元上报内部阶段。
+class StageReportingInspector final : public IInspector {
+public:
+    InferenceResult recognize(int, int, const FrameHandle&, FrameBlockPool&) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return InferenceResult{};
+    }
+    unsigned supportedTypeMask() const override { return 0x3FEu; }
+    void fillStageMetrics(std::vector<StageMetrics>& out) const override {
+        out.push_back(StageMetrics{"decode", 1, 100, 100});
+        out.push_back(StageMetrics{"meter", 2, 500, 300});
     }
 };
 
@@ -1906,6 +1946,255 @@ int main() {
               contains(text, "Completed: 117") && contains(text, "Failed: 1") &&
               contains(text, "[infer]") && contains(text, "Rejected: 2"),
               "T14.8 MetricsCollector aggregates sources and formats metrics table");
+    }
+
+    // ============ T15. 第二步观测：内部阶段细分(StageStats/StageTimer/各单元打点) ============
+    std::printf("-- T15 Stage-level metrics --\n");
+    {
+        // 15.0-15.1 StageStats 累加与 StageMetrics 格式化输出。
+        StageStats stats{"decode", "meter"};
+        {
+            StageTimer t(stats, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        stats.record(0, 123);
+        stats.record(1, 456);
+        std::vector<StageMetrics> rows;
+        stats.fill(rows);
+        check(rows.size() == 2 && rows[0].name == "decode" && rows[0].count == 2 &&
+              rows[0].totalUs > 0 && rows[0].maxUs >= 1000 &&
+              rows[1].name == "meter" && rows[1].count == 1 &&
+              rows[1].totalUs == 456 && rows[1].maxUs == 456,
+              "T15.0 StageStats accumulates count/total/max and StageTimer records scope duration");
+
+        struct StageSource final : IMetricsSource {
+            UnitMetrics m;
+            UnitMetrics metrics() const override { return m; }
+        };
+        StageSource src;
+        src.m.processed = 1; src.m.completed = 1; src.m.totalProcessUs = 1000;
+        src.m.stages.push_back(StageMetrics{"decode", 2, 2000, 1200});
+        MetricsCollector col;
+        col.add("infer", &src);
+        const std::string text = col.format();
+        check(contains(text, "Stages:") && contains(text, "decode") &&
+              contains(text, "avg 1.00 ms") && contains(text, "max 1.20 ms") &&
+              contains(text, "n=2"),
+              "T15.1 MetricsCollector formats per-stage avg/max/count under unit");
+    }
+    {
+        // 15.2 采图单元：一次预置位抓拍的 ptz/dwell/snapshot/clarity/ecc/preset 全部打点并并入 [capture]。
+        DeviceManager reg;
+        auto dev = std::make_unique<NvrDevice>(8, 4096);
+        DeviceConfig dc; dc.id = 7101; dc.type = DeviceType::NVR; dc.name = "stage-nvr";
+        dev->open(dc);
+        NvrDevice* raw = dev.get();
+        const DeviceId id = dc.id;
+        reg.registerDevice(std::move(dev));
+        DeviceControlService ctl;
+        ctl.attach(&reg);
+        HikConfig cfg;
+        cfg.dwellMs = 5;
+        SleepyClarity clarity;
+        SleepyOffset offset;
+
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+        YyCaptureUnit cap;
+        cap.configure(ps.stream);
+        cap.init(rt);
+        cap.attach(&reg, &ctl, id, &raw->pool(), cfg, nullptr, &offset, &clarity);
+        check(cap.start() > 0, "T15.2a capture unit starts for stage metrics");
+
+        RunRequest req;
+        req.epoch = 0;
+        req.routeId = "t15-capture";
+        req.channel = 1;
+        InspectionPreset preset;
+        preset.presetSn = 2;
+        preset.standardImg = "std.jpg";
+        InspectionPoint pt;
+        pt.busId = 2;
+        pt.name = "p2";
+        preset.points.push_back(pt);
+        req.presets.push_back(std::move(preset));
+        const bool posted = (cap.post(std::move(req)) == 0);
+        const bool done = waitUntil([&] { return cap.metrics().processed >= 1; }, 3000);
+        const UnitMetrics cm = cap.metrics();
+        const StageMetrics* sPreset = findStage(cm, "preset");
+        const StageMetrics* sPtz = findStage(cm, "ptz");
+        const StageMetrics* sDwell = findStage(cm, "dwell");
+        const StageMetrics* sSnap = findStage(cm, "snapshot");
+        const StageMetrics* sClarity = findStage(cm, "clarity");
+        const StageMetrics* sEcc = findStage(cm, "ecc");
+        check(posted && done && cm.completed == 1 && cm.failed == 0 &&
+              sPreset && sPtz && sDwell && sSnap && sClarity && sEcc &&
+              sPreset->count == 1 && sPtz->count == 1 && sDwell->count == 1 &&
+              sSnap->count == 1 && sClarity->count == 1 && sEcc->count == 1 &&
+              sPreset->totalUs > 0 && sDwell->totalUs > 0 &&
+              sClarity->totalUs >= 1000 && sEcc->totalUs >= 1000 &&
+              raw->pool().inUse() == 0,
+              "T15.2 capture unit records preset/ptz/dwell/snapshot/clarity/ecc stages");
+        cap.stop();
+    }
+    {
+        // 15.3 ReportUnit：encodeBatch / 原图拷贝 / 平台报告组装发布 / 上传入队 分开计时。
+        FrameBlockPool pool(4, 256);
+        FrameHandle fh;
+        const bool acq = pool.acquire(fh);
+        const std::uint8_t jpeg[] = {0xFF, 0xD8, 0xFF, 0xD9};
+        if (acq) {
+            std::memcpy(pool.map(fh), jpeg, sizeof(jpeg));
+            FrameMeta fm; fm.format = FrameFormat::JPEG; fm.bytesUsed = sizeof(jpeg);
+            fm.width = 2; fm.height = 2; fm.tsMs = 1764490980000LL;
+            pool.setMeta(fh, fm);
+        }
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+        MessageBus bus;
+        RecordingUploader up;
+        CountingBatchEncoder enc;
+        ReportPipeline rp;
+        rp.init(rt, &bus, &up, &enc);
+
+        ReportRequest req;
+        req.meta.taskName = "t15-report"; req.meta.sipId = "sip"; req.meta.channel = "ch1";
+        req.meta.localChannel = 1; req.meta.presetSn = 2; req.meta.totalPoints = 3;
+        req.meta.alarmUpload = "http://platform.test/report";
+        req.meta.silentUploadUrl = "http://silent.test/upload";
+        req.frame = FrameLease(&pool, fh);
+        ReportPointVerdict p1;
+        p1.busId = 2; p1.name = "p2"; p1.calType = 2;
+        p1.verdict.hasBox = true; p1.verdict.bx1 = 1; p1.verdict.by1 = 2;
+        p1.verdict.bx2 = 3; p1.verdict.by2 = 4;
+        p1.verdict.alarmDesc = "hit"; p1.verdict.alarmType = "SwitchValue";
+        p1.toPlatform = true; p1.platformSeq = 1;
+        req.points.push_back(std::move(p1));
+        ReportPointVerdict p2;
+        p2.busId = 3; p2.name = "p3"; p2.calType = 2;
+        p2.verdict.alarmType = "SwitchValue"; p2.toPlatform = true; p2.platformSeq = 2;
+        req.points.push_back(std::move(p2));
+        ReportPointVerdict p3;
+        p3.busId = 4; p3.name = "p4"; p3.toOurs = true; p3.silentText = "maybe";
+        p3.verdict.detected = true; p3.verdict.confidence = 0.4f;
+        req.points.push_back(std::move(p3));
+
+        const bool accepted = rp.reportUnit.submit(std::move(req));
+        const bool idle = rp.waitIdle(3000);
+        const UnitMetrics rm = rp.reportUnit.metrics();
+        const StageMetrics* sEnc = findStage(rm, "encode");
+        const StageMetrics* sCopy = findStage(rm, "copy-jpeg");
+        const StageMetrics* sReport = findStage(rm, "report");
+        const StageMetrics* sUpload = findStage(rm, "upload");
+        check(acq && accepted && idle && rm.completed == 1 &&
+              sEnc && sCopy && sReport && sUpload &&
+              sEnc->count == 1 && sCopy->count == 1 &&
+              sReport->count == 2 && sUpload->count == 1 &&
+              pool.inUse() == 0,
+              "T15.3 ReportUnit records encode/copy-jpeg/report/upload stages");
+        rp.stop();
+    }
+    {
+        // 15.4 Orchestrator：逐点 judge 与向 ReportUnit 提交请求的耗时。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+        InspectionOrchestrator orch;
+        orch.configure(ps.orchestrator);
+        orch.init(rt);
+        orch.setChannelMap("ch1", 1);
+        ReportUnit ru;
+        ru.configure(ps.orchestrator);
+        ru.init(rt);
+        orch.setReportUnit(&ru);
+        YyCalibration c1;
+        c1.type = 2; c1.presetSn = 2;
+        c1.x1 = 0; c1.y1 = 0; c1.x2 = 100; c1.y2 = 100;
+        orch.setCalibration(1, 10, c1);
+        YyCaptureUnit cap;
+        cap.configure(ps.stream);
+        cap.init(rt);
+        orch.attachInspectionUnits(&cap, nullptr);
+
+        Json cmd = Json::object();
+        cmd["message_id"] = Json("t15-orch");
+        Json tasks = Json::array();
+        Json t = Json::object();
+        t["taskName"] = Json("task"); t["cameraSipId"] = Json("sip");
+        t["cameraChannel"] = Json("ch1"); t["alarmUpload"] = Json("http://u");
+        Json algos = Json::array(); algos.push_back(Json("all")); t["algos"] = algos;
+        Json psArr = Json::array();
+        Json p = Json::object(); p["presetId"] = Json(2); p["presetName"] = Json("p2");
+        psArr.push_back(p); t["presets"] = psArr; tasks.push_back(t); cmd["tasks"] = tasks;
+        CommandMsg cm; cm.topic = topics::kCmdInspection; cm.json = makeJson(std::move(cmd));
+        OrchMessage om(std::move(cm));
+        orch.handleNow(om);
+
+        FrameBlockPool pool(2, 128);
+        FrameHandle h;
+        const bool gotFrame = pool.acquire(h);
+        if (gotFrame) {
+            const std::uint8_t j[] = {0xFF, 0xD8, 0xFF, 0xD9};
+            std::memcpy(pool.map(h), j, sizeof(j));
+            FrameMeta fm; fm.format = FrameFormat::JPEG; fm.bytesUsed = sizeof(j);
+            fm.tsMs = 1764490980000LL; pool.setMeta(h, fm);
+        }
+        RecognizedEvent ev;
+        ev.routeId = "t15-orch#ch1#task"; ev.channel = 1; ev.presetSn = 2;
+        ev.status = InferenceStatus::Success;
+        ev.frame = FrameLease(&pool, h);
+        ev.recs.push_back(YyRecognition{"KaiGuanOFF", 0.9f, 20, 20, 60, 60});
+        OrchMessage evMsg(std::move(ev));
+        orch.handleNow(evMsg);
+        const bool idle = ru.waitIdle(3000);
+        const UnitMetrics om2 = orch.metrics();
+        const StageMetrics* sJudge = findStage(om2, "judge");
+        const StageMetrics* sSubmit = findStage(om2, "submit");
+        check(gotFrame && idle && sJudge && sSubmit &&
+              sJudge->count == 1 && sSubmit->count == 1 &&
+              sJudge->totalUs > 0 && sSubmit->totalUs > 0 &&
+              ru.reportsGenerated() == 1 && pool.inUse() == 0,
+              "T15.4 Orchestrator records judge/submit stages and hands report to ReportUnit");
+        orch.requestStop();
+        cap.stop();
+        orch.stop();
+        ru.stop();
+    }
+    {
+        // 15.5 YyInferUnit 把 Inspector 的内部阶段并入 [infer] 快照。
+        FrameBlockPool pool(2, 128);
+        FrameHandle h;
+        const bool gotFrame = pool.acquire(h);
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+        StageReportingInspector insp;
+        YyInferUnit inf;
+        inf.configure(ps.detect);
+        inf.init(rt);
+        inf.attach(&pool, &insp, nullptr);
+        check(inf.start() > 0, "T15.5a infer unit starts for stage metrics");
+        InferRequest ir;
+        ir.routeId = "t15-infer"; ir.channel = 1; ir.presetSn = 2;
+        ir.frame = FrameLease(&pool, h);
+        const bool posted = (inf.post(std::move(ir)) == 0);
+        const bool done = waitUntil([&] { return inf.metrics().processed >= 1; }, 3000);
+        const UnitMetrics im = inf.metrics();
+        const StageMetrics* sDecode = findStage(im, "decode");
+        const StageMetrics* sMeter = findStage(im, "meter");
+        check(gotFrame && posted && done && im.completed == 1 &&
+              im.totalProcessUs > 0 &&
+              sDecode && sDecode->count == 1 && sDecode->totalUs == 100 &&
+              sMeter && sMeter->count == 2 && sMeter->totalUs == 500 &&
+              sMeter->maxUs == 300 && pool.inUse() == 0,
+              "T15.5 YyInferUnit merges inspector stage metrics into [infer]");
+        inf.stop();
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);
