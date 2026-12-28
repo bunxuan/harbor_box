@@ -21,6 +21,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -87,6 +88,14 @@ int main(int argc, char** argv) {
     }
     std::signal(SIGINT, iotboxInspectSignal);
     std::signal(SIGTERM, iotboxInspectSignal);
+
+    // 周期指标输出间隔（毫秒）：默认 30s；IOTBOX_METRICS_INTERVAL_MS=0 可关闭周期输出，收尾仍输出一次。
+    long long metricsIntervalMs = 30000;
+    if (const char* env = std::getenv("IOTBOX_METRICS_INTERVAL_MS")) {
+        char* end = nullptr;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end != env && v >= 0) metricsIntervalMs = v;
+    }
 
     // —— 1) 先只读一次配置拿 log_file，让装配期的日志也能落盘 ——
     std::string err;
@@ -215,12 +224,24 @@ int main(int argc, char** argv) {
     if (cmd.payload.json) bus.publish(cmd);
 
     bool timedOut = false;
+    auto lastMetricsAt = std::chrono::steady_clock::now();
+    auto maybeLogMetrics = [&] {
+        if (metricsIntervalMs <= 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastMetricsAt).count() >= metricsIntervalMs) {
+            a.logMetrics("metrics");
+            lastMetricsAt = now;
+        }
+    };
     if (mqttMode) {
         // 常驻: MQTT 收包 -> L1 解码 -> bus -> Orchestrator, 每次任务异步跑, 不占网络线程。
         logx::info("", "[inspect] mqtt mode: topic=%s, waiting for task (Ctrl-C to quit)\n",
                     cfg.mqttTopic.c_str());
         if (cmd.payload.json) logx::info("", "[inspect] preloaded task=%s published\n", taskPath.c_str());
-        while (!gStop.load()) std::this_thread::sleep_for(200ms);
+        while (!gStop.load()) {
+            std::this_thread::sleep_for(200ms);
+            maybeLogMetrics();
+        }
     } else {
         // 不再硬封顶 290s：总预算按物理预置位估算（含驻留/抓图重试/推理），另加无进展看门狗；
         //   snapshot 无 presets 清单，按长时间总兜底 + 无进展超时收口。
@@ -261,6 +282,7 @@ int main(int argc, char** argv) {
                 break;
             }
             std::this_thread::sleep_for(100ms);
+            maybeLogMetrics();
         }
         const InspectionProgress p = orch.progress();
         if (p.phase == InspPhase::DONE) {
@@ -310,6 +332,8 @@ int main(int argc, char** argv) {
     a.uploadWorker.stop();
     layer.stop();
     devices.stopAll();
+    // 收尾统一输出一次最终指标（含停机前排空/取消后的队列计数）。
+    a.logMetrics("metrics");
     if (dryRun) {
         logx::info("", "[inspect] dry-run HTTP post count=%zu last_url=%s\n",
                     recordingHttp.postCount(),

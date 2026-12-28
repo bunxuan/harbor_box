@@ -48,9 +48,23 @@ void WorkerUnitBase::stop() {
 void WorkerUnitBase::runLoop() {
     Task t;
     while (running_.load(std::memory_order_relaxed)) {
-        if (input_ && input_->waitPop(t, 50))
+        if (!input_ || !input_->waitPop(t, 50)) continue;
+        const auto start = std::chrono::steady_clock::now();
+        try {
             handleNow(t);                              // 真正业务在子类
+        } catch (...) {
+            runStats_.record(elapsedUsSince(start), false);
+            throw;                                     // 保持原有异常语义，不吞异常
+        }
+        runStats_.record(elapsedUsSince(start), true);
     }
+}
+
+UnitMetrics WorkerUnitBase::metrics() const {
+    UnitMetrics m;
+    if (input_) m.queue = input_->metrics();
+    runStats_.fill(m);
+    return m;
 }
 
 } // namespace iotbox

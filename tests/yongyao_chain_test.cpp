@@ -197,6 +197,32 @@ private:
     bool release_ = false;
 };
 
+// 统一 Unit 指标测试替身：handleNow 睡眠几毫秒后正常返回。
+class MetricsTypedUnit final : public TypedUnitBase<int> {
+public:
+    std::atomic<int> handled{0};
+    int sleepMs = 2;
+    explicit MetricsTypedUnit(int ms = 2) : sleepMs(ms) {}
+private:
+    void handleNow(int&) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+        handled.fetch_add(1);
+    }
+};
+
+class MetricsWorkerUnit final : public WorkerUnitBase {
+public:
+    std::atomic<int> handled{0};
+    int sleepMs = 2;
+    explicit MetricsWorkerUnit(int ms = 2) : sleepMs(ms) {}
+    UnitId id() const override { return 9001; }
+private:
+    void handleNow(Task&) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+        handled.fetch_add(1);
+    }
+};
+
 // 构造永耀下发命令 JSON（现行新协议形状：task 级 algo 逗号串 + preset_bus_id=null）。
 //   chCount > 0: 复刻真实命令形状(通道数截断, 预置位数量取真实值 157/155/53)——协议测试用;
 //   chCount == 0: 单通道任务, 预置位编号 from..to —— 执行单元测试用。
@@ -1734,13 +1760,152 @@ int main() {
         check(started && first && entered && second && !third &&
               worker.droppedCount() == 1 && worker.queuedCount() == 1,
               "T13.13 UploadWorker bounds queued count and rejects overflow");
+        const UnitMetrics uploadQ = worker.metrics();
+        check(uploadQ.queue.capacity == 1 && uploadQ.queue.accepted == 2 &&
+              uploadQ.queue.rejected == 1 && uploadQ.queue.evicted == 0 &&
+              uploadQ.queue.current == 1 && uploadQ.queue.peak == 1 &&
+              uploadQ.queue.bytesCapacity == 1024 * 1024 &&
+              uploadQ.queue.bytesCurrent == 16,
+              "T13.14 UploadWorker exposes queue count/bytes/accept/reject metrics");
         std::thread stopper([&] { worker.stop(); });
         const bool cancelled = waitUntil([&] { return worker.droppedCount() == 2; }, 2000);
         blocking.release();
         stopper.join();
         check(cancelled && blocking.completed() == 1 && worker.successCount() == 1 &&
               worker.droppedCount() == 2 && !worker.submit(makeUpload()),
-              "T13.14 UploadWorker stop cancels queued, joins in-flight, rejects after stop");
+              "T13.15 UploadWorker stop cancels queued, joins in-flight, rejects after stop");
+        const UnitMetrics uploadDone = worker.metrics();
+        check(uploadDone.queue.cancelled == 1 && uploadDone.queue.current == 0 &&
+              uploadDone.queue.dequeued == 1 &&
+              uploadDone.queue.waitTotalUs >= 0 && uploadDone.queue.waitMaxUs >= 0 &&
+              uploadDone.processed == 1 && uploadDone.completed == 1 &&
+              uploadDone.failed == 0 && uploadDone.maxProcessUs > 0,
+              "T13.16 UploadWorker records cancelled/wait/upload duration metrics");
+    }
+
+    // ============ T14. 第一步观测：统一 Unit 耗时 + 队列快照 + 汇总 ============
+    std::printf("-- T14 Unified unit metrics + queue metrics --\n");
+    {
+        // 14.1-14.2 REJECT 队列：容量/峰值/接受/拒绝 + 出队等待。
+        BoundedQueue<int> q(2, DropPolicy::REJECT);
+        const QueueMetrics q0 = q.metrics();
+        check(q0.capacity == 2 && q0.current == 0 && q0.peak == 0 &&
+              q0.accepted == 0 && q0.rejected == 0 && q0.evicted == 0,
+              "T14.0 initial queue metrics snapshot");
+        const bool p1 = q.tryPush(1);
+        const bool p2 = q.tryPush(2);
+        const bool p3 = q.tryPush(3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        int v = 0;
+        const bool popped = q.waitPop(v, 0);
+        const QueueMetrics q1 = q.metrics();
+        check(p1 && p2 && !p3 && popped && v == 1 && q1.capacity == 2 &&
+              q1.current == 1 && q1.peak == 2 && q1.accepted == 2 &&
+              q1.rejected == 1 && q1.evicted == 0 && q1.dequeued == 1 &&
+              q1.waitTotalUs > 0 && q1.waitMaxUs > 0,
+              "T14.1 REJECT queue tracks peak/accepted/rejected/dequeue-wait");
+    }
+    {
+        // 14.3 DISCARD_OLDEST：旧项淘汰计 evicted，新项仍计入 accepted。
+        BoundedQueue<int> q(2, DropPolicy::DISCARD_OLDEST);
+        int hookCalls = 0;
+        q.setDiscardHook([&](int&) { ++hookCalls; });
+        (void)q.tryPush(1);
+        (void)q.tryPush(2);
+        const bool p3 = q.tryPush(3);
+        const QueueMetrics m = q.metrics();
+        check(p3 && hookCalls == 1 && m.accepted == 3 && m.evicted == 1 &&
+              m.rejected == 0 && m.current == 2 && m.peak == 2,
+              "T14.2 DISCARD_OLDEST queue counts evicted separately from accepted");
+    }
+    {
+        // 14.4 DISCARD_NEWEST：新项拒绝计 rejected，不触发 discard hook。
+        BoundedQueue<int> q(1, DropPolicy::DISCARD_NEWEST);
+        int hookCalls = 0;
+        q.setDiscardHook([&](int&) { ++hookCalls; });
+        const bool p1 = q.tryPush(1);
+        const bool p2 = q.tryPush(2);
+        const QueueMetrics m = q.metrics();
+        check(p1 && !p2 && hookCalls == 0 && m.accepted == 1 &&
+              m.rejected == 1 && m.evicted == 0 && m.current == 1 && m.peak == 1,
+              "T14.3 DISCARD_NEWEST queue counts rejected without eviction");
+    }
+    {
+        // 14.5-14.6 TypedUnitBase / WorkerUnitBase 统一统计 handleNow 次数与耗时。
+        RuntimeManager rt;
+        DefaultProfileProvider prof;
+        const ResourceProfileSet ps = prof.forPlatform(PlatformId::RK3588);
+        rt.init(ps);
+
+        MetricsTypedUnit typed;
+        typed.configure(ps.stream);
+        typed.init(rt);
+        check(typed.start() > 0, "T14.4 TypedUnitBase start for metrics");
+        (void)typed.post(1);
+        (void)typed.post(2);
+        const bool typedDone = waitUntil([&] { return typed.metrics().processed == 2; }, 3000);
+        const UnitMetrics tm = typed.metrics();
+        check(typedDone && tm.completed == 2 && tm.failed == 0 &&
+              tm.totalProcessUs > 0 && tm.maxProcessUs > 0 &&
+              tm.queue.accepted == 2 && tm.queue.dequeued == 2 &&
+              tm.queue.current == 0 && tm.queue.peak >= 1,
+              "T14.5 TypedUnitBase records handleNow count/duration and queue metrics");
+        typed.stop();
+
+        MetricsWorkerUnit worker;
+        worker.configure(ps.control);
+        worker.init(rt);
+        check(worker.start() > 0, "T14.6 WorkerUnitBase start for metrics");
+        Task task;
+        task.id = 1;
+        worker.post(task);
+        const bool workerDone = waitUntil([&] { return worker.metrics().processed == 1; }, 3000);
+        const UnitMetrics wm = worker.metrics();
+        check(workerDone && wm.completed == 1 && wm.failed == 0 &&
+              wm.totalProcessUs > 0 && wm.maxProcessUs > 0 &&
+              wm.queue.accepted == 1 && wm.queue.dequeued == 1 &&
+              wm.queue.current == 0,
+              "T14.7 WorkerUnitBase records handleNow count/duration and queue metrics");
+        worker.stop();
+    }
+    {
+        // 14.8 MetricsCollector 汇总/格式化（显式注册、同名 source 去重、文本可读）。
+        struct FakeSource final : IMetricsSource {
+            UnitMetrics m;
+            UnitMetrics metrics() const override { return m; }
+        };
+        FakeSource s1, s2;
+        s1.m.queue.capacity = 32;
+        s1.m.queue.current = 2;
+        s1.m.queue.peak = 5;
+        s1.m.queue.accepted = 120;
+        s1.m.queue.rejected = 1;
+        s1.m.queue.dequeued = 118;
+        s1.m.queue.waitTotalUs = 150000;
+        s1.m.queue.waitMaxUs = 9000;
+        s1.m.processed = 118;
+        s1.m.completed = 117;
+        s1.m.failed = 1;
+        s1.m.totalProcessUs = 450000;
+        s1.m.maxProcessUs = 90000;
+        s2.m.queue.capacity = 16;
+        s2.m.queue.rejected = 2;
+        MetricsCollector collector;
+        collector.add("capture-1", &s1);
+        collector.add("infer", &s2);
+        collector.add("capture", &s1);            // 同 source 更新名称，不重复登记
+        const auto rows = collector.snapshot();
+        const std::string text = collector.format();
+        check(rows.size() == 2 && rows[0].name == "capture" &&
+              rows[1].name == "infer" &&
+              contains(text, "HARBOR RUNTIME METRICS") &&
+              contains(text, "[capture]") && contains(text, "Queue:   2/32 (peak 5)") &&
+              contains(text, "Rejected: 1") &&
+              contains(text, "Wait:    avg 1.27 ms") &&
+              contains(text, "Process: avg 3.81 ms") &&
+              contains(text, "Completed: 117") && contains(text, "Failed: 1") &&
+              contains(text, "[infer]") && contains(text, "Rejected: 2"),
+              "T14.8 MetricsCollector aggregates sources and formats metrics table");
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

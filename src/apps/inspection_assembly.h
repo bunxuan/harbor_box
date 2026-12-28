@@ -44,6 +44,7 @@ public:
     ~InspectionAssembly();
 
     bool build(const AssemblyOptions& opt, std::string& err);
+    void logMetrics(const char* tag = "metrics") const;   // 汇总输出当前 Unit/队列指标
 
     // 配置
     AppConfig cfg;
@@ -80,7 +81,8 @@ public:
     ClarityEstimator                    clarity;
     ReportImageEncoder                  reportImage;   // 入口按需挂给 orch
 #endif
-    // 观测
+    // 观测（只做汇总输出，不参与调度/扩缩容）
+    MetricsCollector metrics;
     int         channel = 0;      // 单通道模式用的本地通道; 全通道模式为默认 NVR 通道
     std::size_t usedPoints = 0;   // 本通道接进编排的标定点数(单通道模式有意义)
 };

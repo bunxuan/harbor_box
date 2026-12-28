@@ -10,7 +10,7 @@
 | L1 表示层 | `include/iotbox/presentation/`、`src/presentation/` | MQTT 入站、连接/主题鉴权、`YongYaoCodec` 归一、`MessageBus`、egress 邮箱（条数+16MiB 双预算）与 HTTP 出口 | `PresentationLayer`、`MqttEndpoint`、`YongYaoCodec`、`AuthService`、`MessageBus`、`CurlCliImageUploader`、`RecordingImageUploader` |
 | L2 业务层 | `include/iotbox/business/`、`src/business/` | 巡检/person 编排、采图/推理单元、判定、报告处理与图片上传 | `InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`ReportUnit`、`UploadWorker`、`InspectionJudge`、`PersonOrchestrator` |
 | L3 设备与数据 | `include/iotbox/driver/`、`src/driver/` | 设备抽象、NVR/云台/传感器、帧池与 RAII 帧租约、HAL | `IDevice`、`IFrameSource`、`NvrDevice`、`PtzDevice`、`FrameBlockPool`、`FrameLease`、`RockchipHal` |
-| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
+| 并发底座 | `include/iotbox/core/`、`src/core/` | JSON、日志、队列、单元基座、运行时画像、对外投递契约、轻量只读观测 | `BoundedQueue`、`WorkerUnitBase`、`TypedUnitBase<Msg>`、`RuntimeManager`、`QueueMetrics`/`UnitMetrics`/`MetricsCollector`、`IMessageBus`（`core/messaging.h`）、`IImageUploader`/`IHttpClient`/`IReportEgress`（`core/egress.h`） |
 | 配置/视觉/模型 | `include/iotbox/config/`、`vision/`、`business/inspection/`、`business/person/` | 统一配置装载、图像编解码/清晰度/ECC/标注、RKNN 模型封装 | `AppConfig`、`ImageCodec`、`RknnInspector`、`PersonInspector` |
 
 分层边界：
@@ -34,6 +34,7 @@
   - `TypedUnitBase<Msg>`：队列元素是强类型结构体，用于巡检内部链（`InspectionOrchestrator`、`YyCaptureUnit`、`YyInferUnit`、`ReportUnit`），不经过 JSON 和话题字符串；`post(Msg&&)` 支持 move-only 消息（如携带 `FrameLease` 的 `ReportRequest`）。
 - worker 生命周期收口：`start()/stop()` 在基座内用生命周期锁串行化并幂等，线程创建异常会回收已起线程；析构先 `stop()`（`TypedUnitBase`/`WorkerUnitBase` 基类析构兜底，派生类如 `ReportUnit`/`UploadWorker`/`PersonOrchestrator` 也显式先停线程，避免基类析构阶段访问已销毁成员）。`ReportUnit`/`UploadWorker` 的 stop 语义：等待当前处理/在途上传结束，取消未发队列项并释放其帧/字节，之后拒绝新请求；上传 worker 的 stop 是终态。
 - 队列与线程参数来自 `ResourceProfileSet`（`DefaultProfileProvider` 按平台分档），`RuntimeManager::createQueue<T>()` 是装配期唯一建队列入口。
+- 轻量只读观测（第一步）：`include/iotbox/core/metrics.h` 定义 `QueueMetrics` / `UnitMetrics` / `IMetricsSource` / `MetricsCollector`，只做汇总输出，不参与调度、不增减线程。`BoundedQueue` 记录当前/峰值条数、accepted/rejected/evicted/dequeued 与排队等待（入队打时间戳、出队计算微秒级 wait）；`TypedUnitBase` / `WorkerUnitBase` 在 `runLoop` 统一记录 `handleNow` 执行次数与耗时（微秒级累计/最大，不含 `waitPop` 排队），`UploadWorker` 额外记录条数/字节上限、拒绝/取消、队列等待与上传调用耗时。`RuntimeManager` 仍只保存画像和建队列。
 
 ## 3. 巡检与图片采集两条业务线
 
@@ -66,7 +67,7 @@
 ## 5. 入口与构建目标
 
 - 共享装配：`src/apps/inspection_assembly.{h,cpp}`（config / NVR / Runtime / Orchestrator / Inspector / 采图与推理单元 / `ReportUnit` / `UploadWorker`）。`ReportUnit` 复用 `orchestrator` 档位（单线程、REJECT），装配根把它接到 `MessageBus`、`UploadWorker`、`InspectionOrchestrator`（`setReportUnit`）；`UploadWorker` 始终注入图片上传器（默认 `CurlCliImageUploader`，`dryRun` 为 `RecordingImageUploader`）；干跑报告走 `RecordingHttpClient`；inspector 的能力位传给 orchestrator。成员声明顺序保证 `reportUnit` 先于 `uploadWorker` 析构。
-- `iotbox_inspect` 一次性模式不装载 MQTT 配置（只有 `--mqtt` 才连接 broker）；`--task` 接受原始事件或已归一 cmd JSON，并识别归一 snapshot（含 `uploadUrl`、无 `presets/alarmUpload`）；等待按预置位预算 + 无进展看门狗，退出码看终态/processed/skipped/aborted，不再看 reportCount。`DONE` 后依次等待 `reportUnit.waitIdle(5000)`、`uploadWorker.waitIdle(5000)`；日志分别打印编排者进度、ReportUnit 队列/生成/编码失败/上传交接统计、UploadWorker 队列/成功/失败/丢弃统计。关闭顺序：停入站 → 取消任务并停采图/推理 → 停编排者 → 停 ReportUnit（处理当前项并归还队列残留帧）→ 停 UploadWorker（取消未发上传、join 在途）→ 排空 egress → 停设备。
+- `iotbox_inspect` 一次性模式不装载 MQTT 配置（只有 `--mqtt` 才连接 broker）；`--task` 接受原始事件或已归一 cmd JSON，并识别归一 snapshot（含 `uploadUrl`、无 `presets/alarmUpload`）；等待按预置位预算 + 无进展看门狗，退出码看终态/processed/skipped/aborted，不再看 reportCount。装配根在 `metrics` 中注册 orchestrator/report/upload/infer/capture-chN；`inspect_main` 默认每 30s（`IOTBOX_METRICS_INTERVAL_MS` 可调，0 关闭周期）输出一次指标，停机收尾再输出最终快照；`lab_main` 停机后输出最终快照。`DONE` 后依次等待 `reportUnit.waitIdle(5000)`、`uploadWorker.waitIdle(5000)`；日志分别打印编排者进度、ReportUnit 队列/生成/编码失败/上传交接统计、UploadWorker 队列/成功/失败/丢弃统计。关闭顺序：停入站 → 取消任务并停采图/推理 → 停编排者 → 停 ReportUnit（处理当前项并归还队列残留帧）→ 停 UploadWorker（取消未发上传、join 在途）→ 排空 egress → 停设备。
 - `iotbox_lab` 与 `iotbox_replay` 同样装配并启动 `UploadWorker`/`ReportUnit`，`DONE` 后等待两者 idle，关闭顺序与 `iotbox_inspect` 一致；`iotbox_replay` 的 `ReportUnit` 挂真实 `ReportImageEncoder`（一次 `encodeBatch`）并把报告发布到 `MessageBus`。
 - `iotbox_replay` 生成的新协议任务带 `algos`：默认每物理预置位一条单预置位任务（只带该位第一个可用业务点类型），`IOTBOX_REPLAY_ALL=1` 每通道一条任务（全部点类型并集）。
 - 可执行目标：`iotbox_inspect`（生产常驻/一次性）、`iotbox_lab`（单通道实验）、`iotbox_shots`（预置位抓图）、`iotbox_config_dump`、`iotbox_replay`、`iotbox_offset_probe`、`iotbox_person_main`、`iotbox_person_probe`、`yongyao_test`。

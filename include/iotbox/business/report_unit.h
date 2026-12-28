@@ -14,6 +14,7 @@
 #define IOTBOX_REPORT_UNIT_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -98,13 +99,13 @@ struct ReportRequest {
 //   - JPEG 字节由请求 ownedJpeg 持有，上传线程不接触帧池。
 //   - start 幂等且可由 submit 懒启动；stop 取消未发队列项并 join 在途上传；stop 后不可重启。
 // ==================================================================
-class UploadWorker final {
+class UploadWorker final : public IMetricsSource {
 public:
     static constexpr std::size_t kDefaultQueueCap = 64;
     static constexpr std::size_t kDefaultQueueBytes = 16u * 1024u * 1024u;
 
     UploadWorker();
-    ~UploadWorker();
+    ~UploadWorker() override;
     UploadWorker(const UploadWorker&) = delete;
     UploadWorker& operator=(const UploadWorker&) = delete;
 
@@ -114,6 +115,7 @@ public:
     bool start();
     void stop();
     bool submit(ImageUploadRequest&& req);
+    UnitMetrics metrics() const override;          // 队列(条数/字节/等待) + uploader 调用耗时
 
     std::size_t queuedCount() const { return queued_.load(); }
     std::size_t successCount() const { return ok_.load(); }
@@ -126,11 +128,16 @@ private:
     bool startLocked();
     void loop();
 
+    struct PendingUpload {
+        ImageUploadRequest req;
+        std::chrono::steady_clock::time_point enqueuedAt;
+    };
+
     IImageUploader* uploader_ = nullptr;
     mutable std::mutex lifeMtx_;                  // 串行化 start/stop/submit 生命周期
-    mutable std::mutex mtx_;                      // 保护队列/运行状态
+    mutable std::mutex mtx_;                      // 保护队列/运行状态/队列计数
     std::condition_variable cv_;
-    std::deque<ImageUploadRequest> q_;
+    std::deque<PendingUpload> q_;
     std::size_t bytes_ = 0;
     std::size_t maxCount_ = kDefaultQueueCap;
     std::size_t maxBytes_ = kDefaultQueueBytes;
@@ -143,7 +150,17 @@ private:
     std::atomic<std::size_t> queued_{0};
     std::atomic<std::size_t> ok_{0};
     std::atomic<std::size_t> failed_{0};
-    std::atomic<std::size_t> dropped_{0};
+    std::atomic<std::size_t> dropped_{0};         // rejected + cancelled 合计(兼容旧统计)
+
+    // 队列统计(均在 mtx_ 下读写)；uploadStats_ 为原子累加，可由 metrics() 跨线程快照。
+    std::size_t   peak_ = 0;
+    std::uint64_t accepted_ = 0;
+    std::uint64_t rejected_ = 0;
+    std::uint64_t cancelled_ = 0;
+    std::uint64_t dequeued_ = 0;
+    std::uint64_t waitTotalUs_ = 0;
+    std::uint64_t waitMaxUs_ = 0;
+    UnitRunStats  uploadStats_;
 };
 
 // ==================================================================

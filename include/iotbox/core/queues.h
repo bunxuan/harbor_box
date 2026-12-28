@@ -17,6 +17,7 @@
 #ifndef IOTBOX_QUEUES_H
 #define IOTBOX_QUEUES_H
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -28,6 +29,7 @@
 #include <utility>
 
 #include "iotbox/core/common.h"
+#include "iotbox/core/metrics.h"
 
 namespace iotbox {
 
@@ -40,7 +42,8 @@ public:
     virtual ~IQueue() = default;
     virtual bool        tryPush(T&& v)                  = 0;  // 满时按 DropPolicy 处理；false=未入队
     virtual bool        waitPop(T& out, int timeoutMs)  = 0;  // 空则最多等 timeoutMs；超时返回 false
-    virtual std::size_t watermark() const               = 0;  // 当前滞留元素数，供动态调参/告警
+    virtual std::size_t watermark() const               = 0;  // 当前滞留元素数（兼容旧接口）
+    virtual QueueMetrics metrics() const                = 0;  // 队列观测快照：当前/峰值/接受/拒绝/淘汰/等待
     // S-2: 资源回收钩子。队列在 DISCARD_OLDEST 背压下淘汰旧元素时, 用它归还旧元素隐含持有的资源(如帧槽)。
     //   REJECT / DISCARD_NEWEST 不会触发本钩子；若新元素被拒, 调用方按 false 自行回收。
     virtual void        setDiscardHook(std::function<void(T&)>) {}
@@ -73,16 +76,18 @@ public:
         {
             std::lock_guard<std::mutex> g(m_);
             if (q_.size() >= capacity_) {
-                if (drop_ == DropPolicy::REJECT) {
-                    return false;                              // 新元素未入队，所有权归调用方
-                } else if (drop_ == DropPolicy::DISCARD_OLDEST) {
-                    victim.emplace(std::move(q_.front()));     // 淘汰最旧的已入队元素
-                    q_.pop_front();
-                } else {                                       // DISCARD_NEWEST
-                    return false;                              // 新元素未入队，所有权归调用方
+                if (drop_ == DropPolicy::REJECT || drop_ == DropPolicy::DISCARD_NEWEST) {
+                    ++rejected_;                               // 新元素未入队，所有权归调用方
+                    return false;
                 }
+                // DISCARD_OLDEST：淘汰最旧的已入队元素；新元素仍接受并计入 accepted，旧元素计 evicted。
+                victim.emplace(std::move(q_.front().value));
+                q_.pop_front();
+                ++evicted_;
             }
-            q_.emplace_back(std::move(v));
+            q_.push_back(Entry{std::move(v), std::chrono::steady_clock::now()});
+            ++accepted_;
+            if (q_.size() > peak_) peak_ = q_.size();
         }
         cv_.notify_one();                                      // 唤醒一个等待的消费者
         if (victim && onDiscard_) onDiscard_(*victim);         // 锁外回收，避免锁顺序问题
@@ -95,8 +100,17 @@ public:
                           [&] { return !q_.empty(); })) {     // 谓词防虚假唤醒
             return false;                                      // 超时空返回
         }
-        out = std::move(q_.front());
+        Entry e = std::move(q_.front());
         q_.pop_front();
+        const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - e.enqueuedAt).count();
+        if (waitUs > 0) {
+            const std::uint64_t u = static_cast<std::uint64_t>(waitUs);
+            waitTotalUs_ += u;
+            if (u > waitMaxUs_) waitMaxUs_ = u;
+        }
+        ++dequeued_;
+        out = std::move(e.value);
         return true;
     }
 
@@ -105,13 +119,42 @@ public:
         return q_.size();
     }
 
+    QueueMetrics metrics() const override {
+        std::lock_guard<std::mutex> g(m_);
+        QueueMetrics m;
+        m.capacity = capacity_;
+        m.current = q_.size();
+        m.peak = peak_;
+        m.accepted = accepted_;
+        m.rejected = rejected_;
+        m.evicted = evicted_;
+        m.dequeued = dequeued_;
+        m.waitTotalUs = waitTotalUs_;
+        m.waitMaxUs = waitMaxUs_;
+        return m;
+    }
+
 private:
-    mutable std::mutex m_;                 // 保护 q_
+    // 队列内元素带成功入队时间戳，出队时计算排队等待；业务 T 本身不需要感知时间字段。
+    struct Entry {
+        T value;
+        std::chrono::steady_clock::time_point enqueuedAt;
+    };
+
+    mutable std::mutex m_;                 // 保护 q_ 及下方统计字段
     std::condition_variable cv_;           // 消费者等待/生产者唤醒
-    std::deque<T> q_;                      // 有界 FIFO 元素
+    std::deque<Entry> q_;                  // 有界 FIFO 元素
     std::size_t capacity_;                 // 元素条数封顶(至少 1)
     DropPolicy drop_;                      // 队满策略
     std::function<void(T&)> onDiscard_;    // S-2: 被淘汰旧元素的资源回收钩子(默认空)
+
+    std::size_t   peak_ = 0;               // 历史峰值条数(仅锁内读写)
+    std::uint64_t accepted_ = 0;
+    std::uint64_t rejected_ = 0;
+    std::uint64_t evicted_ = 0;
+    std::uint64_t dequeued_ = 0;
+    std::uint64_t waitTotalUs_ = 0;
+    std::uint64_t waitMaxUs_ = 0;
 };
 
 } // namespace iotbox

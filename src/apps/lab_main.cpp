@@ -175,6 +175,7 @@ int main(int argc, char** argv) {
     a.orch.stop();
     a.reportUnit.stop();
     a.uploadWorker.stop();
+    a.logMetrics("metrics");
     if (a.cam) a.cam->close();
     // 成功判据: 出过报告(巡检) 或 至少完成一个点(图片采集没有报告, reports 恒为 0)
     return (a.orch.reportCount() > 0 || a.orch.processedCount() > 0) ? 0 : 7;

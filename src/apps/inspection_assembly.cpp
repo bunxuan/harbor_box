@@ -281,7 +281,23 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
     logx::info("", "[assembly] confidence thresholds: low=%.2f (silent) high=%.2f (yongyao)",
                static_cast<double>(cfg.confidenceLowThreshold),
                static_cast<double>(cfg.confidenceHighThreshold));
+
+    // —— 10) 观测注册：只登记只读指标源，由入口周期/收尾时拉取快照输出 ——
+    metrics.clear();
+    metrics.add("orchestrator", &orch);
+    metrics.add("report", &reportUnit);
+    metrics.add("upload", &uploadWorker);
+    if (inf) metrics.add("infer", inf.get());
+    for (std::size_t i = 0; i < caps.size(); ++i) {
+        std::string name = "capture";
+        if (i < chans.size()) name += "-" + std::to_string(chans[i]);
+        metrics.add(name, caps[i].get());
+    }
     return true;
+}
+
+void InspectionAssembly::logMetrics(const char* tag) const {
+    logx::info(tag ? tag : "metrics", "%s", metrics.format().c_str());
 }
 
 }  // namespace apps

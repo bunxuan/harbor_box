@@ -76,7 +76,7 @@ public:
 };
 
 // actor 基座：把"输入队列 + 固定线程 + 循环体"沉淀成通用能力，子类只写 handleNow。
-class WorkerUnitBase : public IWorkerUnit {
+class WorkerUnitBase : public IWorkerUnit, public IMetricsSource {
 public:
     ~WorkerUnitBase() override { stop(); }
 
@@ -87,11 +87,12 @@ public:
     int  start() override;                                   // 起 threads_ 条线程(幂等)
     void stop() override;                                    // 关停并 join 全部线程
     void handleNow(Task&) override {}                        // 子类覆写: 真正的处理逻辑
+    UnitMetrics metrics() const override;                    // 队列 + handleNow 统一观测
 
     QueueHandle<Task>& inputQueue() { return input_; }       // 装配期接线/观测用
 
 protected:
-    void runLoop();                                          // waitPop(50ms) -> handleNow
+    void runLoop();                                          // waitPop(50ms) -> handleNow(计时)
 
     UnitProfile         profile_{};
     QueueHandle<Task>   input_;                 // 本单元输入队列
@@ -99,6 +100,7 @@ protected:
     std::atomic<bool>   running_{false};
     std::mutex          poolMtx_;               // 保护 pool_ 的一次性构建
     std::vector<std::thread> pool_;             // 常驻线程(起好后不再变动)
+    UnitRunStats        runStats_;              // handleNow 处理次数/耗时(原子累加)
 };
 
 // ————————————————————————————————————————————————
@@ -108,11 +110,18 @@ protected:
 //  面向总线的单元仍继承 WorkerUnitBase(如 PersonOrchestrator / DeviceControlService)。
 // ————————————————————————————————————————————————
 template <class Msg>
-class TypedUnitBase {
+class TypedUnitBase : public IMetricsSource {
 public:
     virtual ~TypedUnitBase() { stop(); }
 
     void configure(const UnitProfile& p) { profile_ = p; }
+
+    UnitMetrics metrics() const override {                   // 输入队列 + handleNow 统一观测
+        UnitMetrics m;
+        if (input_) m.queue = input_->metrics();
+        runStats_.fill(m);
+        return m;
+    }
 
     void init(RuntimeManager& rt);                           // 建输入队列(MPMC BoundedQueue)；定义见 RuntimeManager 之后
 
@@ -164,11 +173,18 @@ public:
     QueueHandle<Msg>& inputQueue() { return input_; }        // 装配期接线/观测/丢弃钩子
 
 protected:
-    void runLoop() {                                         // waitPop(50ms) -> handleNow
+    void runLoop() {                                         // waitPop(50ms) -> handleNow(计时)
         Msg t;
         while (running_.load(std::memory_order_relaxed)) {
-            if (input_ && input_->waitPop(t, 50))
+            if (!input_ || !input_->waitPop(t, 50)) continue;
+            const auto start = std::chrono::steady_clock::now();
+            try {
                 handleNow(t);                                // 真正业务在子类
+            } catch (...) {
+                runStats_.record(elapsedUsSince(start), false);
+                throw;                                       // 保持原有异常语义，不吞异常
+            }
+            runStats_.record(elapsedUsSince(start), true);
         }
     }
     virtual void handleNow(Msg&) = 0;                        // 子类只写这一个纯业务函数
@@ -179,6 +195,7 @@ protected:
     std::atomic<bool>   running_{false};
     std::mutex          poolMtx_;                            // 保护 pool_ 的一次性构建
     std::vector<std::thread> pool_;                          // 常驻线程(起好后不再变动)
+    UnitRunStats        runStats_;                           // handleNow 处理次数/耗时(原子累加)
 };
 
 // ————————————————————————————————————————————————
