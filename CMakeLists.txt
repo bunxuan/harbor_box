@@ -30,6 +30,7 @@ add_library(iotbox STATIC
     src/core/json.cpp
     src/core/logx.cpp
     src/core/runtime.cpp
+    src/core/hardware_metrics.cpp
     src/config/app_config.cpp
     src/driver/driver.cpp
     src/presentation/presentation.cpp

@@ -7,6 +7,7 @@
 #define IOTBOX_APPS_INSPECTION_ASSEMBLY_H
 
 #include "iotbox/config/app_config.h"
+#include "iotbox/core/hardware_metrics.h"
 #include "iotbox/core/runtime.h"
 #include "iotbox/driver/driver.h"
 #include "iotbox/business/business.h"
@@ -83,6 +84,7 @@ public:
 #endif
     // 观测（只做汇总输出，不参与调度/扩缩容）
     MetricsCollector metrics;
+    mutable HardwareSampler hardwareSampler;   // 进程内 CPU/NPU 只读采样；logMetrics 时计算窗口均值
     int         channel = 0;      // 单通道模式用的本地通道; 全通道模式为默认 NVR 通道
     std::size_t usedPoints = 0;   // 本通道接进编排的标定点数(单通道模式有意义)
 };

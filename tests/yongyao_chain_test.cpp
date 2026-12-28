@@ -4,9 +4,12 @@
 // 返回码: 0=全部通过, 1=存在失败(失败项逐条打印)。
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -18,6 +21,7 @@
 #include "iotbox/core/json.h"
 #include "iotbox/core/topics.h"
 #include "iotbox/business/business.h"
+#include "iotbox/core/hardware_metrics.h"
 #include "iotbox/presentation/presentation.h"
 #include "iotbox/vision/offset_estimator.h"
 #include "iotbox/presentation/yongyao_codec.h"
@@ -2195,6 +2199,80 @@ int main() {
               sMeter->maxUs == 300 && pool.inUse() == 0,
               "T15.5 YyInferUnit merges inspector stage metrics into [infer]");
         inf.stop();
+    }
+
+    // ============ T16. 第三步观测：进程内 CPU/NPU 硬件指标 ============
+    std::printf("-- T16 Hardware metrics (CPU/NPU) --\n");
+    {
+        std::uint64_t ticks = 0;
+        const bool ok1 = parseProcStatCpuTicks(
+            "1234 (iotbox (test) worker) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15", ticks);
+        std::uint64_t badTicks = 0;
+        const bool bad1 = parseProcStatCpuTicks("1234 (no fields)", badTicks);
+        check(ok1 && ticks == 23 && !bad1,
+              "T16.0 parse /proc/self/stat utime+stime with comm containing spaces/parens");
+    }
+    {
+        double v = 0.0;
+        const bool a = parseNpuLoadText("NPU load:  Core0: 0%, Core1: 12%, Core2: 24%,\n", v) &&
+                       std::fabs(v - 12.0) < 0.01;
+        const bool b = parseNpuLoadText("12@1000000000Hz\n", v) && std::fabs(v - 12.0) < 0.01;
+        const bool c = parseNpuLoadText("45\n", v) && std::fabs(v - 45.0) < 0.01;
+        const bool d = !parseNpuLoadText("not a load value", v);
+        const bool e = !parseNpuLoadText("1000000000Hz", v);
+        check(a && b && c && d && e,
+              "T16.1 parse NPU load text (core percents / devfreq value / invalid)");
+    }
+    {
+        HardwareMetrics m;
+        m.cpuAvailable = true; m.processCpuPercent = 42.3;
+        m.sampleWindowSec = 30.0; m.processCpuTimeMs = 123450;
+        m.threads.push_back(CpuThreadMetrics{1234, "worker", 35.1});
+        m.npuAvailable = true; m.npuLoadPercent = 23.0; m.npuSource = "/x/load";
+        const std::string text = formatHardwareMetrics(m);
+        HardwareMetrics u;
+        u.cpuAvailable = false; u.cpuError = "no proc";
+        u.npuAvailable = false; u.npuError = "no npu file";
+        const std::string utext = formatHardwareMetrics(u);
+        check(contains(text, "HARBOR HARDWARE METRICS") && contains(text, "[Hardware]") &&
+              contains(text, "CPU Usage:   42.30%") && contains(text, "100%=1 core") &&
+              contains(text, "window 30.00s") && contains(text, "total 123.45s") &&
+              contains(text, "tid 1234") && contains(text, "worker") && contains(text, "35.10%") &&
+              contains(text, "NPU Usage:   23.00%") && contains(text, "source=/x/load") &&
+              contains(utext, "CPU Usage:   unavailable (no proc)") &&
+              contains(utext, "NPU Usage:   unavailable (no npu file)"),
+              "T16.2 format hardware metrics (CPU/threads/NPU + unavailable reasons)");
+    }
+    {
+        const auto path = std::filesystem::temp_directory_path() /
+            ("iotbox_npu_load_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt");
+        { std::ofstream f(path); f << "NPU load: Core0: 10%, Core1: 30%\n"; }
+        HardwareSampler hs({path.string()}, 2);
+        const HardwareMetrics m = hs.sample();
+        const std::string text = formatHardwareMetrics(m);
+        const bool readOk = m.npuAvailable && std::fabs(m.npuLoadPercent - 20.0) < 0.01 &&
+                            m.npuSource == path.string() &&
+                            contains(text, "NPU Usage:   20.00%") &&
+                            contains(text, "source=" + path.string());
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        const std::string missing = path.string() + ".missing";
+        HardwareSampler hs2({missing}, 2);
+        const HardwareMetrics m2 = hs2.sample();
+        check(readOk && !m2.npuAvailable && m2.npuError.find(missing) != std::string::npos &&
+              contains(formatHardwareMetrics(m2), "NPU Usage:   unavailable"),
+              "T16.3 HardwareSampler reads NPU load file and reports missing path");
+    }
+    {
+        HardwareSampler hs;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const HardwareMetrics m = hs.sample();
+        const std::string text = formatHardwareMetrics(m);
+        check(m.cpuAvailable && std::isfinite(m.processCpuPercent) &&
+              m.processCpuPercent >= 0.0 && m.sampleWindowSec > 0.0 &&
+              contains(text, "HARBOR HARDWARE METRICS") && contains(text, "CPU Usage:"),
+              "T16.4 HardwareSampler samples process CPU and formats output");
     }
 
     std::printf("\n======== Result: %d passed, %d failed ========\n", gPass, gFail);

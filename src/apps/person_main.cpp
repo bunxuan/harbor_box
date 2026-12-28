@@ -16,6 +16,7 @@
 //   namespace { 退出信号 / 资源画像 / 命令行 / 两条驱动路径 }
 //   main()      —— 装配 + 分派
 #include "iotbox/core/json.h"
+#include "iotbox/core/hardware_metrics.h"
 #include "iotbox/core/runtime.h"
 #include "iotbox/core/topics.h"
 #include "iotbox/business/person/person_config.h"
@@ -293,12 +294,15 @@ int main(int argc, char** argv) {
 
     layer.start();
     orch.start();
+    HardwareSampler hwSampler;   // 进程内 CPU/NPU 只读基线；退出时输出最终汇总
 
     std::printf("[person] nvr=%s interval=%dms channels=%zu report=%s%s\n",
                 opt.nvrIp.c_str(), intervalMs, opt.channels.size(),
                 opt.reportUrl.empty() ? "(none)" : opt.reportUrl.c_str(),
                 cli.dryRun ? " (dry-run)" : "");
 
-    if (cli.frames > 0) return runNCycles(orch, layer, cli.frames);
-    return runForever(orch, layer, intervalMs);
+    const int rc = cli.frames > 0 ? runNCycles(orch, layer, cli.frames)
+                                  : runForever(orch, layer, intervalMs);
+    std::printf("%s", formatHardwareMetrics(hwSampler.sample()).c_str());
+    return rc;
 }

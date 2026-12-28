@@ -297,7 +297,9 @@ bool InspectionAssembly::build(const AssemblyOptions& opt, std::string& err) {
 }
 
 void InspectionAssembly::logMetrics(const char* tag) const {
-    logx::info(tag ? tag : "metrics", "%s", metrics.format().c_str());
+    std::string text = metrics.format();
+    text += formatHardwareMetrics(hardwareSampler.sample());
+    logx::info(tag ? tag : "metrics", "%s", text.c_str());
 }
 
 }  // namespace apps
